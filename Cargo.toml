@@ -6,6 +6,8 @@ members = [
     "crates/bridle-plugin",
     "crates/bridle-intel",
     "crates/bridle-rpc",
+    "crates/bridle-surface",
+    "crates/bridle-tui",
     "crates/bridled",
     "crates/bridle",
 ]
@@ -22,8 +24,11 @@ bridle-intel = { path = "crates/bridle-intel" }
 bridle-plugin = { path = "crates/bridle-plugin" }
 bridle-rpc = { path = "crates/bridle-rpc" }
 bridle-store = { path = "crates/bridle-store" }
+bridle-surface = { path = "crates/bridle-surface" }
 clap = { version = "4", features = ["derive"] }
+crossterm = "0.28"
 libsql = { version = "0.9", default-features = false, features = ["core"] }
+ratatui = "0.29"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"

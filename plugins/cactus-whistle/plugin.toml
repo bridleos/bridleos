@@ -1,0 +1,24 @@
+[plugin]
+id = "cactus-whistle"
+version = "0.1.0"
+description = "Local on-device voice transcription plugin powered by Cactus Whistle."
+
+[runtime]
+kind = "rpc-stdio"
+entrypoint = "python3"
+args = ["main.py"]
+inject = []
+
+[capabilities]
+allow = [
+  "fs.read",
+  "command.register",
+]
+
+[[commands]]
+name = "voice.status"
+description = "Check whether Cactus Whistle and local audio capture tools are available"
+
+[[commands]]
+name = "voice.transcribe"
+description = "Transcribe a local audio file offline using Cactus Whistle"

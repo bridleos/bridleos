@@ -79,6 +79,16 @@ enum Commands {
         #[command(subcommand)]
         action: ProcessCommands,
     },
+    /// Launch the local HTML preview & adaptive workspace surface (for browser or WebView).
+    Ui {
+        #[arg(long, default_value = ".")]
+        path: PathBuf,
+        #[arg(long, default_value_t = 7878)]
+        port: u16,
+        /// Open the surface URL automatically with xdg-open.
+        #[arg(long, default_value_t = false)]
+        open: bool,
+    },
     /// Gracefully shut down bridled.
     Shutdown,
 }
@@ -455,6 +465,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 print_json(&res);
             }
         },
+        Commands::Ui { path, port, open } => {
+            ensure_daemon_running(&socket, cli.no_autostart).await?;
+            let url = format!("http://127.0.0.1:{port}");
+            println!("Bridle workspace surface running at {url} (Ctrl+C to stop)");
+            if open {
+                let _ = std::process::Command::new("xdg-open").arg(&url).spawn();
+            }
+            bridle_surface::serve_surface(socket, path, port).await?;
+        }
     }
 
     Ok(())

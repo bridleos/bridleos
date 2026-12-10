@@ -29,30 +29,35 @@ Most AI harnesses are built to funnel you into a single workflow and a single cl
 - [x] [`bridle-intel`](crates/bridle-intel) (offline `LocalHashEmbedder`, `ModelRouter`, turn compactor, and TypeSafe Jev `Classifier` online upgrade with automatic local fallback)
 - [x] `mcp-stdio` MCP adapter plugin runtime & `ProcessSupervisor` (LIFO-disposed background dev servers/engines) in [`bridle-plugin`](crates/bridle-plugin)
 
-**Next (Phase 3):**
-- [ ] TUI client & lightweight Tauri desktop GUI rendering declarative plugin panels and HTML previews
-- [ ] Cactus Whistle local voice-input client plugin
+**Phase 3 (Complete):**
+- [x] [`bridle-tui`](crates/bridle-tui) keyboard-driven TUI thin client (`ratatui` + `crossterm`) for plugins, hot-reload/rollback, processes, and memory search
+- [x] [`bridle-surface`](crates/bridle-surface) local HTTP/HTML preview & adaptive workspace server (`bridle ui --open` for browser or WebView/Tauri)
+- [x] [`cactus-whistle`](plugins/cactus-whistle) local voice-input plugin (Cactus Whistle + `pw-record`/`arecord` detection)
+
+**Next (Phase 4):**
+- [ ] Cactus Needle shadow-mode tool prediction & periodic local LoRA fine-tuning from accepted traces
+- [ ] Agent-assisted live plugin mutation loop (`plugin.inspect` → `validate` → blue/green `reload`)
 
 ### Quickstart
 
 ```bash
-# Run all unit & end-to-end tests (16 tests, offline)
+# Run all unit & end-to-end tests (18 tests, offline)
 cargo test
 
 # Initialize any folder (auto-detects music/web-api/godot/blank & auto-starts bridled)
-cargo run -p bridle -- init /path/to/project
+cargo run -p bridle -- init ~/Projects/music/oeuvre
+
+# Launch the keyboard-driven TUI or local HTML preview surface
+cargo run -p bridle-tui -- --project ~/Projects/music/oeuvre
+cargo run -p bridle -- ui --path ~/Projects/music/oeuvre --open
 
 # Run a plugin command, compact turns into libSQL vector memory, and search
-cargo run -p bridle -- run song.render --args '{"file": "sunrise.txt", "theme": "dark"}' --path /path/to/project
-cargo run -p bridle -- memory compact --path /path/to/project
-cargo run -p bridle -- memory search "sunrise chords" --path /path/to/project
+cargo run -p bridle -- run song.render --args '{"file": "sunrise.txt", "theme": "dark"}' --path ~/Projects/music/oeuvre
+cargo run -p bridle -- memory compact --path ~/Projects/music/oeuvre
+cargo run -p bridle -- memory search "sunrise chords" --path ~/Projects/music/oeuvre
 
 # Classify & route tasks (offline baseline; set TYPESAFE_API_KEY for Jev upgrade)
 cargo run -p bridle -- route "transpose these guitar chords"
-
-# Supervise background dev servers / engines tied to the project lifecycle
-cargo run -p bridle -- process start dev cargo watch -x run --path /path/to/project
-cargo run -p bridle -- process list --path /path/to/project
 ```
 
 ---
