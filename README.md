@@ -19,8 +19,8 @@ Most AI harnesses are built to funnel you into a single workflow and a single cl
 
 **Phase 1 (In Progress):**
 - [x] Cargo workspace & [`bridle-core`](crates/bridle-core) microkernel (`Context`, `Fiber`, `Disposer`, `ServiceRegistry`, `EventBus`, `PolicyGate`, and `Classifier` trait seam)
-- [ ] `bridle-store` (`libSQL` global & project persistence)
-- [ ] `bridle-plugin` (TOML manifests & out-of-process JSON-RPC runtime)
+- [x] [`bridle-store`](crates/bridle-store) (`libSQL` global & project persistence, capability grants, plugin snapshots, KV, audit log, turns)
+- [x] [`bridle-plugin`](crates/bridle-plugin) (TOML manifests, `rpc-stdio` runtime, blue/green hot-reload & rollback, `scaffold`/`validate`/`contract` authoring primitives)
 - [ ] `bridled` daemon & `bridle` thin CLI
 - [ ] Reference `song-to-html` plugin
 

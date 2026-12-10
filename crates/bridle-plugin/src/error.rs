@@ -1,0 +1,40 @@
+use bridle_core::Capability;
+use thiserror::Error;
+
+pub type Result<T> = std::result::Result<T, PluginError>;
+
+#[derive(Debug, Error)]
+pub enum PluginError {
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+
+    #[error("manifest TOML parse error: {0}")]
+    Toml(#[from] toml::de::Error),
+
+    #[error("JSON-RPC error: {0}")]
+    Json(#[from] serde_json::Error),
+
+    #[error("kernel error: {0}")]
+    Core(#[from] bridle_core::KernelError),
+
+    #[error("store error: {0}")]
+    Store(#[from] bridle_store::StoreError),
+
+    #[error("plugin '{plugin_id}' failed health check: {reason}")]
+    HealthCheckFailed { plugin_id: String, reason: String },
+
+    #[error("plugin '{plugin_id}' protocol error: {message}")]
+    Protocol { plugin_id: String, message: String },
+
+    #[error("plugin '{plugin_id}' requires user approval for capabilities: {capabilities:?}")]
+    ApprovalRequired {
+        plugin_id: String,
+        capabilities: Vec<Capability>,
+    },
+
+    #[error("not found: {0}")]
+    NotFound(String),
+
+    #[error("unsupported runtime: {0}")]
+    UnsupportedRuntime(String),
+}
