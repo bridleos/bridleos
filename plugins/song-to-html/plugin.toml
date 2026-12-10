@@ -1,0 +1,25 @@
+[plugin]
+id = "song-to-html"
+version = "0.1.0"
+description = "Renders plain-text chord and lyric sheets into clean, standalone HTML."
+
+[runtime]
+kind = "rpc-stdio"
+entrypoint = "python3"
+args = ["main.py"]
+inject = []
+
+[capabilities]
+allow = [
+  "fs.read",
+  "command.register",
+  "ui.view",
+]
+
+[[commands]]
+name = "song.render"
+description = "Render a plain-text song file or raw text with [Chord] markers into HTML"
+
+[[views]]
+name = "song.preview"
+kind = "html"

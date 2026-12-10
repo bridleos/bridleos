@@ -17,17 +17,32 @@ Most AI harnesses are built to funnel you into a single workflow and a single cl
 
 ## Current Status
 
-**Phase 1 (In Progress):**
+**Phase 1 (Complete):**
 - [x] Cargo workspace & [`bridle-core`](crates/bridle-core) microkernel (`Context`, `Fiber`, `Disposer`, `ServiceRegistry`, `EventBus`, `PolicyGate`, and `Classifier` trait seam)
 - [x] [`bridle-store`](crates/bridle-store) (`libSQL` global & project persistence, capability grants, plugin snapshots, KV, audit log, turns)
 - [x] [`bridle-plugin`](crates/bridle-plugin) (TOML manifests, `rpc-stdio` runtime, blue/green hot-reload & rollback, `scaffold`/`validate`/`contract` authoring primitives)
-- [ ] `bridled` daemon & `bridle` thin CLI
-- [ ] Reference `song-to-html` plugin
+- [x] [`bridle-rpc`](crates/bridle-rpc), [`bridled`](crates/bridled) headless daemon, and [`bridle`](crates/bridle) thin CLI
+- [x] Reference [`song-to-html`](plugins/song-to-html) plugin (plain-text chords/lyrics → standalone HTML)
 
-### Quick Verification
+**Next (Phase 2):**
+- [ ] Vector embeddings (`F32_BLOB`) & compacted session synopses in `libSQL`
+- [ ] Smart model router & TypeSafe Jev `Classifier` online upgrade
+- [ ] MCP adapter plugin & process supervisor
+
+### Quickstart
 
 ```bash
+# Run all unit & end-to-end tests
 cargo test
+
+# Start the headless daemon
+cargo run -p bridled
+
+# In another terminal: inspect plugin contract, mount a project, or run a command
+cargo run -p bridle -- plugin contract
+cargo run -p bridle -- status
+cargo run -p bridle -- mount /path/to/project
+cargo run -p bridle -- run song.render --args '{"file": "sunrise.txt", "theme": "dark"}'
 ```
 
 ---

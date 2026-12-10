@@ -1,0 +1,433 @@
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Instant;
+
+use bridle_core::{Capability, Context};
+use bridle_plugin::{PluginManager, ProjectManifest, ReloadOutcome, plugin_contract};
+use bridle_rpc::{RpcRequest, RpcResponse};
+use bridle_store::{GlobalStore, ProjectStore};
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::{RwLock, watch};
+use tracing::{error, info, warn};
+
+struct MountedProject {
+    name: String,
+    project_ctx: Context,
+    store: Arc<ProjectStore>,
+    plugins: PluginManager,
+}
+
+/// Core state owned by `bridled`.
+pub struct Daemon {
+    root_ctx: Context,
+    global_store: GlobalStore,
+    started_at: Instant,
+    projects: RwLock<HashMap<PathBuf, MountedProject>>,
+    shutdown_tx: watch::Sender<bool>,
+}
+
+impl Daemon {
+    pub async fn new(global_db_path: impl AsRef<Path>) -> Result<Arc<Self>, String> {
+        let global_store = GlobalStore::open(global_db_path)
+            .await
+            .map_err(|e| e.to_string())?;
+        let (shutdown_tx, _) = watch::channel(false);
+        Ok(Arc::new(Self {
+            root_ctx: Context::root(),
+            global_store,
+            started_at: Instant::now(),
+            projects: RwLock::new(HashMap::new()),
+            shutdown_tx,
+        }))
+    }
+
+    pub async fn new_in_memory() -> Result<Arc<Self>, String> {
+        let global_store = GlobalStore::open_in_memory()
+            .await
+            .map_err(|e| e.to_string())?;
+        let (shutdown_tx, _) = watch::channel(false);
+        Ok(Arc::new(Self {
+            root_ctx: Context::root(),
+            global_store,
+            started_at: Instant::now(),
+            projects: RwLock::new(HashMap::new()),
+            shutdown_tx,
+        }))
+    }
+
+    pub fn subscribe_shutdown(&self) -> watch::Receiver<bool> {
+        self.shutdown_tx.subscribe()
+    }
+
+    pub async fn shutdown_all(&self) {
+        let projects: Vec<MountedProject> = {
+            let mut guard = self.projects.write().await;
+            guard.drain().map(|(_, v)| v).collect()
+        };
+        for p in projects {
+            p.plugins.dispose_all().await;
+            p.project_ctx.dispose().await;
+        }
+        self.root_ctx.dispose().await;
+    }
+
+    /// Dispatch a single JSON-RPC 2.0 request.
+    pub async fn handle_request(&self, req: RpcRequest) -> RpcResponse {
+        match self.dispatch(&req.method, req.params).await {
+            Ok(val) => RpcResponse::ok(req.id, val),
+            Err((code, msg)) => RpcResponse::err(req.id, code, msg),
+        }
+    }
+
+    async fn dispatch(&self, method: &str, params: Value) -> Result<Value, (i64, String)> {
+        match method {
+            "daemon.status" => self.handle_status().await,
+            "daemon.shutdown" => {
+                let _ = self.shutdown_tx.send(true);
+                Ok(json!({ "shutting_down": true }))
+            }
+            "project.mount" => self.handle_mount(params).await,
+            "project.unmount" => self.handle_unmount(params).await,
+            "plugin.list" => self.handle_plugin_list(params).await,
+            "plugin.reload" => self.handle_plugin_reload(params).await,
+            "plugin.approve" => self.handle_plugin_approve(params).await,
+            "plugin.rollback" => self.handle_plugin_rollback(params).await,
+            "plugin.contract" => Ok(plugin_contract()),
+            "command.run" => self.handle_command_run(params).await,
+            _ => Err((-32601, format!("unknown method: {method}"))),
+        }
+    }
+
+    async fn handle_status(&self) -> Result<Value, (i64, String)> {
+        let projects = self.projects.read().await;
+        let mut mounted = Vec::new();
+        for (path, proj) in projects.iter() {
+            let plugins = proj
+                .plugins
+                .list_active()
+                .await
+                .into_iter()
+                .map(|(id, version)| json!({ "id": id, "version": version }))
+                .collect::<Vec<_>>();
+            mounted.push(json!({
+                "name": proj.name,
+                "path": path.display().to_string(),
+                "plugins": plugins,
+            }));
+        }
+        Ok(json!({
+            "uptime_secs": self.started_at.elapsed().as_secs(),
+            "mounted_projects": mounted,
+        }))
+    }
+
+    async fn handle_mount(&self, params: Value) -> Result<Value, (i64, String)> {
+        let path = canonical_project_path(&params)?;
+        let manifest_path = path.join(".bridle/bridle.toml");
+        let raw = std::fs::read_to_string(&manifest_path).map_err(|e| {
+            (
+                -32000,
+                format!("failed to read {}: {e}", manifest_path.display()),
+            )
+        })?;
+        let manifest: ProjectManifest =
+            toml::from_str(&raw).map_err(|e| (-32000, format!("invalid bridle.toml: {e}")))?;
+
+        // Unmount previous instance if already mounted at this path.
+        if let Some(prev) = self.projects.write().await.remove(&path) {
+            prev.plugins.dispose_all().await;
+            prev.project_ctx.dispose().await;
+        }
+
+        let db_path = path.join(".bridle/state.db");
+        let store = Arc::new(
+            ProjectStore::open(&db_path)
+                .await
+                .map_err(|e| (-32000, e.to_string()))?,
+        );
+
+        self.global_store
+            .upsert_project(
+                &manifest.project.name,
+                &path.display().to_string(),
+                &manifest.project.name,
+            )
+            .await
+            .map_err(|e| (-32000, e.to_string()))?;
+
+        let project_ctx = self
+            .root_ctx
+            .fork(format!("project:{}", manifest.project.name))
+            .map_err(|e| (-32000, e.to_string()))?;
+        let manager = PluginManager::new(project_ctx.clone(), store.clone());
+
+        let mut results = Vec::new();
+        for pref in manifest.plugins.iter().filter(|p| p.enabled) {
+            let plugin_dir = if pref.source.starts_with('/') {
+                PathBuf::from(&pref.source)
+            } else {
+                path.join(&pref.source)
+            };
+            match manager.mount_or_reload(&plugin_dir).await {
+                Ok(ReloadOutcome::Active {
+                    plugin_id,
+                    version,
+                    snapshot_id,
+                }) => results.push(json!({
+                    "plugin_id": plugin_id,
+                    "status": "active",
+                    "version": version,
+                    "snapshot_id": snapshot_id,
+                })),
+                Ok(ReloadOutcome::PendingApproval { plugin_id, pending }) => results.push(json!({
+                    "plugin_id": plugin_id,
+                    "status": "pending_approval",
+                    "pending": pending,
+                })),
+                Err(err) => results.push(json!({
+                    "plugin_id": pref.id,
+                    "status": "failed",
+                    "error": err.to_string(),
+                })),
+            }
+        }
+
+        self.projects.write().await.insert(
+            path.clone(),
+            MountedProject {
+                name: manifest.project.name.clone(),
+                project_ctx,
+                store,
+                plugins: manager,
+            },
+        );
+
+        Ok(json!({
+            "project": manifest.project.name,
+            "path": path.display().to_string(),
+            "plugins": results,
+        }))
+    }
+
+    async fn handle_unmount(&self, params: Value) -> Result<Value, (i64, String)> {
+        let path = canonical_project_path(&params)?;
+        let removed = self.projects.write().await.remove(&path);
+        match removed {
+            Some(proj) => {
+                proj.plugins.dispose_all().await;
+                proj.project_ctx.dispose().await;
+                Ok(json!({ "unmounted": proj.name, "path": path.display().to_string() }))
+            }
+            None => Err((-32004, format!("project not mounted: {}", path.display()))),
+        }
+    }
+
+    async fn handle_plugin_list(&self, params: Value) -> Result<Value, (i64, String)> {
+        let path = canonical_project_path(&params)?;
+        let projects = self.projects.read().await;
+        let proj = projects
+            .get(&path)
+            .ok_or_else(|| (-32004, format!("project not mounted: {}", path.display())))?;
+        let list = proj
+            .plugins
+            .list_active()
+            .await
+            .into_iter()
+            .map(|(id, version)| json!({ "id": id, "version": version }))
+            .collect::<Vec<_>>();
+        Ok(json!({ "plugins": list }))
+    }
+
+    async fn handle_plugin_reload(&self, params: Value) -> Result<Value, (i64, String)> {
+        let path = canonical_project_path(&params)?;
+        let plugin_id = require_str(&params, "plugin_id")?;
+        let projects = self.projects.read().await;
+        let proj = projects
+            .get(&path)
+            .ok_or_else(|| (-32004, format!("project not mounted: {}", path.display())))?;
+        let outcome = proj
+            .plugins
+            .reload(plugin_id)
+            .await
+            .map_err(|e| (-32000, e.to_string()))?;
+        Ok(outcome_to_json(outcome))
+    }
+
+    async fn handle_plugin_approve(&self, params: Value) -> Result<Value, (i64, String)> {
+        let path = canonical_project_path(&params)?;
+        let plugin_id = require_str(&params, "plugin_id")?;
+        let caps: Vec<Capability> = serde_json::from_value(
+            params
+                .get("capabilities")
+                .cloned()
+                .unwrap_or_else(|| json!([])),
+        )
+        .map_err(|e| (-32602, format!("invalid capabilities: {e}")))?;
+
+        let projects = self.projects.read().await;
+        let proj = projects
+            .get(&path)
+            .ok_or_else(|| (-32004, format!("project not mounted: {}", path.display())))?;
+        let outcome = proj
+            .plugins
+            .approve(plugin_id, &caps, "user")
+            .await
+            .map_err(|e| (-32000, e.to_string()))?;
+        Ok(outcome_to_json(outcome))
+    }
+
+    async fn handle_plugin_rollback(&self, params: Value) -> Result<Value, (i64, String)> {
+        let path = canonical_project_path(&params)?;
+        let plugin_id = require_str(&params, "plugin_id")?;
+        let projects = self.projects.read().await;
+        let proj = projects
+            .get(&path)
+            .ok_or_else(|| (-32004, format!("project not mounted: {}", path.display())))?;
+        let outcome = proj
+            .plugins
+            .rollback(plugin_id)
+            .await
+            .map_err(|e| (-32000, e.to_string()))?;
+        Ok(outcome_to_json(outcome))
+    }
+
+    async fn handle_command_run(&self, params: Value) -> Result<Value, (i64, String)> {
+        let path = canonical_project_path(&params)?;
+        let command = require_str(&params, "command")?;
+        let args = params.get("args").cloned().unwrap_or_else(|| json!({}));
+
+        let projects = self.projects.read().await;
+        let proj = projects
+            .get(&path)
+            .ok_or_else(|| (-32004, format!("project not mounted: {}", path.display())))?;
+
+        let result = proj.plugins.call_command(command, args.clone()).await;
+        let outcome_label = if result.is_ok() { "ok" } else { "error" };
+        let _ = proj
+            .store
+            .record_turn(
+                &format!("{command} {args}"),
+                None,
+                Some(command),
+                Some(outcome_label),
+                None,
+            )
+            .await;
+
+        result.map_err(|e| (-32000, e.to_string()))
+    }
+}
+
+fn canonical_project_path(params: &Value) -> Result<PathBuf, (i64, String)> {
+    let raw = require_str(params, "path")?;
+    let p = PathBuf::from(raw);
+    Ok(std::fs::canonicalize(&p).unwrap_or(p))
+}
+
+fn require_str<'a>(params: &'a Value, key: &str) -> Result<&'a str, (i64, String)> {
+    params
+        .get(key)
+        .and_then(Value::as_str)
+        .ok_or_else(|| (-32602, format!("missing string parameter '{key}'")))
+}
+
+fn outcome_to_json(outcome: ReloadOutcome) -> Value {
+    match outcome {
+        ReloadOutcome::Active {
+            plugin_id,
+            version,
+            snapshot_id,
+        } => json!({
+            "plugin_id": plugin_id,
+            "status": "active",
+            "version": version,
+            "snapshot_id": snapshot_id,
+        }),
+        ReloadOutcome::PendingApproval { plugin_id, pending } => json!({
+            "plugin_id": plugin_id,
+            "status": "pending_approval",
+            "pending": pending,
+        }),
+    }
+}
+
+/// Bind a Unix domain socket and serve JSON-RPC 2.0 requests until shutdown.
+pub async fn serve(daemon: Arc<Daemon>, socket_path: impl AsRef<Path>) -> std::io::Result<()> {
+    let sock = socket_path.as_ref();
+    if let Some(parent) = sock.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    if sock.exists() {
+        let _ = std::fs::remove_file(sock);
+    }
+
+    let listener = UnixListener::bind(sock)?;
+    info!(socket = %sock.display(), "bridled listening");
+
+    let mut shutdown_rx = daemon.subscribe_shutdown();
+
+    loop {
+        tokio::select! {
+            _ = shutdown_rx.changed() => {
+                if *shutdown_rx.borrow() {
+                    info!("bridled received shutdown signal");
+                    break;
+                }
+            }
+            accepted = listener.accept() => {
+                match accepted {
+                    Ok((stream, _)) => {
+                        let d = daemon.clone();
+                        tokio::spawn(async move {
+                            handle_connection(d, stream).await;
+                        });
+                    }
+                    Err(err) => {
+                        warn!(error = %err, "accept failed");
+                    }
+                }
+            }
+        }
+    }
+
+    daemon.shutdown_all().await;
+    let _ = std::fs::remove_file(sock);
+    Ok(())
+}
+
+async fn handle_connection(daemon: Arc<Daemon>, stream: UnixStream) {
+    let (reader, mut writer) = stream.into_split();
+    let mut lines = BufReader::new(reader);
+    let mut buf = String::new();
+
+    loop {
+        buf.clear();
+        match lines.read_line(&mut buf).await {
+            Ok(0) => break,
+            Ok(_) => {
+                let trimmed = buf.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let resp = match serde_json::from_str::<RpcRequest>(trimmed) {
+                    Ok(req) => daemon.handle_request(req).await,
+                    Err(e) => RpcResponse::err(0, -32700, format!("parse error: {e}")),
+                };
+                if let Ok(mut out) = serde_json::to_string(&resp) {
+                    out.push('\n');
+                    if writer.write_all(out.as_bytes()).await.is_err() {
+                        break;
+                    }
+                    let _ = writer.flush().await;
+                }
+            }
+            Err(err) => {
+                error!(error = %err, "connection read error");
+                break;
+            }
+        }
+    }
+}
