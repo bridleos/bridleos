@@ -180,7 +180,7 @@ pub async fn validate_plugin_dir(
 pub fn plugin_contract() -> Value {
     json!({
         "manifest_file": "plugin.toml",
-        "runtimes": ["rpc-stdio", "wasm"],
+        "runtimes": ["rpc-stdio", "mcp-stdio", "wasm"],
         "wire_protocol": {
             "framing": "newline-delimited JSON-RPC 2.0 over stdin/stdout",
             "required_methods": {

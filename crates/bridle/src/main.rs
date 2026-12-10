@@ -1,4 +1,8 @@
-use std::path::PathBuf;
+mod init;
+
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
 
 use bridle_core::CapabilitySet;
 use bridle_plugin::{plugin_contract, scaffold_python_plugin, validate_plugin_dir};
@@ -13,12 +17,30 @@ struct Cli {
     #[arg(long, global = true)]
     socket: Option<PathBuf>,
 
+    /// Do not auto-start bridled if the socket is unavailable.
+    #[arg(long, global = true, default_value_t = false)]
+    no_autostart: bool,
+
     #[command(subcommand)]
     command: Commands,
 }
 
 #[derive(Debug, Subcommand)]
 enum Commands {
+    /// Detect project shape, create `.bridle/bridle.toml`, and mount it in one step.
+    Init {
+        #[arg(default_value = ".")]
+        path: PathBuf,
+        /// Optional explicit project name.
+        #[arg(long)]
+        name: Option<String>,
+        /// Optional profile override (music, web-api, godot, blank).
+        #[arg(long)]
+        profile: Option<String>,
+        /// Only generate files; do not mount into bridled.
+        #[arg(long, default_value_t = false)]
+        no_mount: bool,
+    },
     /// Show daemon uptime, mounted projects, and active plugins.
     Status,
     /// Mount a project directory containing `.bridle/bridle.toml`.
@@ -44,6 +66,18 @@ enum Commands {
     Plugin {
         #[command(subcommand)]
         action: PluginCommands,
+    },
+    /// Compact and search project semantic memory (libSQL vectors + FTS5).
+    Memory {
+        #[command(subcommand)]
+        action: MemoryCommands,
+    },
+    /// Classify an input and route it to the best local or cloud model.
+    Route { input: String },
+    /// Supervise background project processes (dev servers, engines, watchers).
+    Process {
+        #[command(subcommand)]
+        action: ProcessCommands,
     },
     /// Gracefully shut down bridled.
     Shutdown,
@@ -92,9 +126,53 @@ enum PluginCommands {
     Contract,
 }
 
-fn resolve_path(p: &PathBuf) -> String {
+#[derive(Debug, Subcommand)]
+enum MemoryCommands {
+    /// Compact recent turns into an embedded synopsis in `.bridle/state.db`.
+    Compact {
+        #[arg(long, default_value_t = 20)]
+        limit: i64,
+        #[arg(long, default_value = ".")]
+        path: PathBuf,
+    },
+    /// Search compacted synopses via vector cosine distance or FTS5.
+    Search {
+        query: String,
+        #[arg(long, default_value = "vector")]
+        mode: String,
+        #[arg(long, default_value_t = 5)]
+        limit: i64,
+        #[arg(long, default_value = ".")]
+        path: PathBuf,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ProcessCommands {
+    /// Start a supervised background process for a project.
+    Start {
+        name: String,
+        program: String,
+        args: Vec<String>,
+        #[arg(long, default_value = ".")]
+        path: PathBuf,
+    },
+    /// Stop a supervised process by name.
+    Stop {
+        name: String,
+        #[arg(long, default_value = ".")]
+        path: PathBuf,
+    },
+    /// List supervised processes for a project.
+    List {
+        #[arg(long, default_value = ".")]
+        path: PathBuf,
+    },
+}
+
+fn resolve_path(p: &Path) -> String {
     std::fs::canonicalize(p)
-        .unwrap_or_else(|_| p.clone())
+        .unwrap_or_else(|_| p.to_path_buf())
         .display()
         .to_string()
 }
@@ -106,25 +184,104 @@ fn print_json(val: &Value) {
     );
 }
 
+/// Ensure `bridled` is reachable on `socket`, spawning it detached in the background if needed.
+async fn ensure_daemon_running(socket: &Path, no_autostart: bool) -> Result<(), Box<dyn std::error::Error>> {
+    if call_daemon(socket, "daemon.status", json!({})).await.is_ok() {
+        return Ok(());
+    }
+    if no_autostart {
+        return Err(format!("bridled is not running on {}", socket.display()).into());
+    }
+
+    // Prefer sibling `bridled` binary next to `bridle`, otherwise fall back to PATH.
+    let daemon_bin = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|p| p.join("bridled")))
+        .filter(|p| p.exists())
+        .unwrap_or_else(|| PathBuf::from("bridled"));
+
+    std::process::Command::new(&daemon_bin)
+        .arg("--socket")
+        .arg(socket)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("failed to auto-start '{}': {e}", daemon_bin.display()))?;
+
+    for _ in 0..40 {
+        if call_daemon(socket, "daemon.status", json!({})).await.is_ok() {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    Err(format!(
+        "bridled was spawned but did not respond on {} within 2s",
+        socket.display()
+    )
+    .into())
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
     let socket = cli.socket.unwrap_or_else(default_socket_path);
 
     match cli.command {
+        Commands::Init {
+            path,
+            name,
+            profile,
+            no_mount,
+        } => {
+            std::fs::create_dir_all(&path)?;
+            let (detected, manifest_path) =
+                init::init_project_dir(&path, name.as_deref(), profile.as_deref())?;
+            if no_mount {
+                print_json(&json!({
+                    "profile": detected.as_str(),
+                    "manifest": manifest_path.display().to_string(),
+                    "mounted": false,
+                }));
+            } else {
+                ensure_daemon_running(&socket, cli.no_autostart).await?;
+                let res = call_daemon(
+                    &socket,
+                    "project.mount",
+                    json!({ "path": resolve_path(&path) }),
+                )
+                .await?;
+                print_json(&json!({
+                    "profile": detected.as_str(),
+                    "manifest": manifest_path.display().to_string(),
+                    "mount": res,
+                }));
+            }
+        }
         Commands::Status => {
+            ensure_daemon_running(&socket, cli.no_autostart).await?;
             let res = call_daemon(&socket, "daemon.status", json!({})).await?;
             print_json(&res);
         }
         Commands::Mount { path } => {
-            let res = call_daemon(&socket, "project.mount", json!({ "path": resolve_path(&path) }))
-                .await?;
+            ensure_daemon_running(&socket, cli.no_autostart).await?;
+            let res = call_daemon(
+                &socket,
+                "project.mount",
+                json!({ "path": resolve_path(&path) }),
+            )
+            .await?;
             print_json(&res);
         }
         Commands::Unmount { path } => {
-            let res =
-                call_daemon(&socket, "project.unmount", json!({ "path": resolve_path(&path) }))
-                    .await?;
+            ensure_daemon_running(&socket, cli.no_autostart).await?;
+            let res = call_daemon(
+                &socket,
+                "project.unmount",
+                json!({ "path": resolve_path(&path) }),
+            )
+            .await?;
             print_json(&res);
         }
         Commands::Run {
@@ -132,6 +289,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             args,
             path,
         } => {
+            ensure_daemon_running(&socket, cli.no_autostart).await?;
             let parsed_args: Value = serde_json::from_str(&args)?;
             let res = call_daemon(
                 &socket,
@@ -151,12 +309,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         Commands::Plugin { action } => match action {
             PluginCommands::List { path } => {
-                let res =
-                    call_daemon(&socket, "plugin.list", json!({ "path": resolve_path(&path) }))
-                        .await?;
+                ensure_daemon_running(&socket, cli.no_autostart).await?;
+                let res = call_daemon(
+                    &socket,
+                    "plugin.list",
+                    json!({ "path": resolve_path(&path) }),
+                )
+                .await?;
                 print_json(&res);
             }
             PluginCommands::Reload { plugin_id, path } => {
+                ensure_daemon_running(&socket, cli.no_autostart).await?;
                 let res = call_daemon(
                     &socket,
                     "plugin.reload",
@@ -170,6 +333,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 capabilities,
                 path,
             } => {
+                ensure_daemon_running(&socket, cli.no_autostart).await?;
                 let res = call_daemon(
                     &socket,
                     "plugin.approve",
@@ -183,6 +347,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 print_json(&res);
             }
             PluginCommands::Rollback { plugin_id, path } => {
+                ensure_daemon_running(&socket, cli.no_autostart).await?;
                 let res = call_daemon(
                     &socket,
                     "plugin.rollback",
@@ -209,6 +374,85 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             PluginCommands::Contract => {
                 print_json(&plugin_contract());
+            }
+        },
+        Commands::Memory { action } => match action {
+            MemoryCommands::Compact { limit, path } => {
+                ensure_daemon_running(&socket, cli.no_autostart).await?;
+                let res = call_daemon(
+                    &socket,
+                    "memory.compact",
+                    json!({ "path": resolve_path(&path), "limit": limit }),
+                )
+                .await?;
+                print_json(&res);
+            }
+            MemoryCommands::Search {
+                query,
+                mode,
+                limit,
+                path,
+            } => {
+                ensure_daemon_running(&socket, cli.no_autostart).await?;
+                let res = call_daemon(
+                    &socket,
+                    "memory.search",
+                    json!({
+                        "path": resolve_path(&path),
+                        "query": query,
+                        "mode": mode,
+                        "limit": limit,
+                    }),
+                )
+                .await?;
+                print_json(&res);
+            }
+        },
+        Commands::Route { input } => {
+            ensure_daemon_running(&socket, cli.no_autostart).await?;
+            let res = call_daemon(&socket, "intel.route", json!({ "input": input })).await?;
+            print_json(&res);
+        }
+        Commands::Process { action } => match action {
+            ProcessCommands::Start {
+                name,
+                program,
+                args,
+                path,
+            } => {
+                ensure_daemon_running(&socket, cli.no_autostart).await?;
+                let res = call_daemon(
+                    &socket,
+                    "process.start",
+                    json!({
+                        "path": resolve_path(&path),
+                        "name": name,
+                        "program": program,
+                        "args": args,
+                    }),
+                )
+                .await?;
+                print_json(&res);
+            }
+            ProcessCommands::Stop { name, path } => {
+                ensure_daemon_running(&socket, cli.no_autostart).await?;
+                let res = call_daemon(
+                    &socket,
+                    "process.stop",
+                    json!({ "path": resolve_path(&path), "name": name }),
+                )
+                .await?;
+                print_json(&res);
+            }
+            ProcessCommands::List { path } => {
+                ensure_daemon_running(&socket, cli.no_autostart).await?;
+                let res = call_daemon(
+                    &socket,
+                    "process.list",
+                    json!({ "path": resolve_path(&path) }),
+                )
+                .await?;
+                print_json(&res);
             }
         },
     }

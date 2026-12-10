@@ -5,17 +5,21 @@ pub mod author;
 pub mod error;
 pub mod manager;
 pub mod manifest;
+pub mod mcp;
 pub mod runtime;
+pub mod supervisor;
 
 pub use author::{ValidationReport, plugin_contract, scaffold_python_plugin, validate_plugin_dir};
 pub use error::{PluginError, Result};
-pub use manager::{PluginManager, ReloadOutcome};
+pub use manager::{CompositeRuntime, PluginManager, ReloadOutcome};
 pub use manifest::{
     CapabilitiesConfig, CommandSpec, IntelligenceConfig, PluginManifest, PluginMeta,
     ProjectManifest, ProjectMeta, ProjectPluginRef, RuntimeConfig, RuntimeKind, ViewSpec,
     bundle_plugin_dir, restore_plugin_files,
 };
+pub use mcp::{McpStdioInstance, McpStdioRuntime};
 pub use runtime::{PluginInstance, PluginRuntime, StdioRpcInstance, StdioRpcRuntime};
+pub use supervisor::{ProcessInfo, ProcessSupervisor};
 
 #[cfg(test)]
 mod tests {

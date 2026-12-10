@@ -21,28 +21,38 @@ Most AI harnesses are built to funnel you into a single workflow and a single cl
 - [x] Cargo workspace & [`bridle-core`](crates/bridle-core) microkernel (`Context`, `Fiber`, `Disposer`, `ServiceRegistry`, `EventBus`, `PolicyGate`, and `Classifier` trait seam)
 - [x] [`bridle-store`](crates/bridle-store) (`libSQL` global & project persistence, capability grants, plugin snapshots, KV, audit log, turns)
 - [x] [`bridle-plugin`](crates/bridle-plugin) (TOML manifests, `rpc-stdio` runtime, blue/green hot-reload & rollback, `scaffold`/`validate`/`contract` authoring primitives)
-- [x] [`bridle-rpc`](crates/bridle-rpc), [`bridled`](crates/bridled) headless daemon, and [`bridle`](crates/bridle) thin CLI
+- [x] [`bridle-rpc`](crates/bridle-rpc), [`bridled`](crates/bridled) headless daemon, and [`bridle`](crates/bridle) thin CLI (with `bridle init` project detection & daemon auto-start)
 - [x] Reference [`song-to-html`](plugins/song-to-html) plugin (plain-text chords/lyrics → standalone HTML)
 
-**Next (Phase 2):**
-- [ ] Vector embeddings (`F32_BLOB`) & compacted session synopses in `libSQL`
-- [ ] Smart model router & TypeSafe Jev `Classifier` online upgrade
-- [ ] MCP adapter plugin & process supervisor
+**Phase 2 (Complete):**
+- [x] Vector embeddings (`F32_BLOB(64)`), FTS5 full-text search, and compacted session synopses in [`bridle-store`](crates/bridle-store)
+- [x] [`bridle-intel`](crates/bridle-intel) (offline `LocalHashEmbedder`, `ModelRouter`, turn compactor, and TypeSafe Jev `Classifier` online upgrade with automatic local fallback)
+- [x] `mcp-stdio` MCP adapter plugin runtime & `ProcessSupervisor` (LIFO-disposed background dev servers/engines) in [`bridle-plugin`](crates/bridle-plugin)
+
+**Next (Phase 3):**
+- [ ] TUI client & lightweight Tauri desktop GUI rendering declarative plugin panels and HTML previews
+- [ ] Cactus Whistle local voice-input client plugin
 
 ### Quickstart
 
 ```bash
-# Run all unit & end-to-end tests
+# Run all unit & end-to-end tests (16 tests, offline)
 cargo test
 
-# Start the headless daemon
-cargo run -p bridled
+# Initialize any folder (auto-detects music/web-api/godot/blank & auto-starts bridled)
+cargo run -p bridle -- init /path/to/project
 
-# In another terminal: inspect plugin contract, mount a project, or run a command
-cargo run -p bridle -- plugin contract
-cargo run -p bridle -- status
-cargo run -p bridle -- mount /path/to/project
-cargo run -p bridle -- run song.render --args '{"file": "sunrise.txt", "theme": "dark"}'
+# Run a plugin command, compact turns into libSQL vector memory, and search
+cargo run -p bridle -- run song.render --args '{"file": "sunrise.txt", "theme": "dark"}' --path /path/to/project
+cargo run -p bridle -- memory compact --path /path/to/project
+cargo run -p bridle -- memory search "sunrise chords" --path /path/to/project
+
+# Classify & route tasks (offline baseline; set TYPESAFE_API_KEY for Jev upgrade)
+cargo run -p bridle -- route "transpose these guitar chords"
+
+# Supervise background dev servers / engines tied to the project lifecycle
+cargo run -p bridle -- process start dev cargo watch -x run --path /path/to/project
+cargo run -p bridle -- process list --path /path/to/project
 ```
 
 ---

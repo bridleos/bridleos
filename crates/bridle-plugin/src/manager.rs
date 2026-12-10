@@ -9,8 +9,31 @@ use tokio::sync::RwLock;
 use tracing::{info, warn};
 
 use crate::error::{PluginError, Result};
-use crate::manifest::{PluginManifest, bundle_plugin_dir, restore_plugin_files};
+use crate::manifest::{PluginManifest, RuntimeKind, bundle_plugin_dir, restore_plugin_files};
+use crate::mcp::McpStdioRuntime;
 use crate::runtime::{PluginInstance, PluginRuntime, StdioRpcRuntime};
+
+/// Default multi-runtime dispatcher supporting both native `rpc-stdio` and `mcp-stdio` plugins.
+#[derive(Default)]
+pub struct CompositeRuntime {
+    rpc: StdioRpcRuntime,
+    mcp: McpStdioRuntime,
+}
+
+#[async_trait::async_trait]
+impl PluginRuntime for CompositeRuntime {
+    async fn spawn(
+        &self,
+        manifest: &PluginManifest,
+        plugin_dir: &Path,
+    ) -> Result<Box<dyn PluginInstance>> {
+        match manifest.runtime.kind {
+            RuntimeKind::RpcStdio => self.rpc.spawn(manifest, plugin_dir).await,
+            RuntimeKind::McpStdio => self.mcp.spawn(manifest, plugin_dir).await,
+            RuntimeKind::Wasm => Err(PluginError::UnsupportedRuntime("wasm (planned)".into())),
+        }
+    }
+}
 
 /// Outcome of mounting or hot-reloading a plugin.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -49,7 +72,7 @@ pub struct PluginManager {
 
 impl PluginManager {
     pub fn new(project_ctx: Context, store: Arc<ProjectStore>) -> Self {
-        Self::with_runtime(project_ctx, store, Arc::new(StdioRpcRuntime::default()))
+        Self::with_runtime(project_ctx, store, Arc::new(CompositeRuntime::default()))
     }
 
     pub fn with_runtime(

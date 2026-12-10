@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::error::{Result, StoreError};
+use crate::memory::{self, MEMORY_MIGRATIONS, MemoryHit, TurnRecord};
 
 const PROJECT_MIGRATIONS: &str = r#"
 CREATE TABLE IF NOT EXISTS plugin_grants (
@@ -83,6 +84,7 @@ impl ProjectStore {
         let db = Builder::new_local(path).build().await?;
         let conn = db.connect()?;
         conn.execute_batch(PROJECT_MIGRATIONS).await?;
+        conn.execute_batch(MEMORY_MIGRATIONS).await?;
         Ok(Self { _db: db, conn })
     }
 
@@ -90,6 +92,7 @@ impl ProjectStore {
         let db = Builder::new_local(":memory:").build().await?;
         let conn = db.connect()?;
         conn.execute_batch(PROJECT_MIGRATIONS).await?;
+        conn.execute_batch(MEMORY_MIGRATIONS).await?;
         Ok(Self { _db: db, conn })
     }
 
@@ -292,6 +295,34 @@ impl ProjectStore {
             )
             .await?;
         Ok(())
+    }
+
+    // --- Semantic Memory (F32_BLOB Vectors + FTS5) ---
+
+    pub async fn save_synopsis(
+        &self,
+        title: &str,
+        synopsis: &str,
+        tags: &[String],
+        embedding: &[f32],
+    ) -> Result<i64> {
+        memory::save_synopsis(&self.conn, title, synopsis, tags, embedding).await
+    }
+
+    pub async fn search_synopses_vector(
+        &self,
+        query_embedding: &[f32],
+        limit: i64,
+    ) -> Result<Vec<MemoryHit>> {
+        memory::search_synopses_vector(&self.conn, query_embedding, limit).await
+    }
+
+    pub async fn search_synopses_fts(&self, query: &str, limit: i64) -> Result<Vec<MemoryHit>> {
+        memory::search_synopses_fts(&self.conn, query, limit).await
+    }
+
+    pub async fn list_recent_turns(&self, limit: i64) -> Result<Vec<TurnRecord>> {
+        memory::list_recent_turns(&self.conn, limit).await
     }
 }
 

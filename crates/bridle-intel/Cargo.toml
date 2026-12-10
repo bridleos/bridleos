@@ -1,0 +1,15 @@
+[package]
+name = "bridle-intel"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Offline-first embeddings, smart model routing, turn compaction, and TypeSafe Jev classifier upgrade for Bridle."
+
+[dependencies]
+async-trait.workspace = true
+bridle-core.workspace = true
+bridle-store.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true

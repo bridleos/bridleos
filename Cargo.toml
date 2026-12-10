@@ -4,6 +4,7 @@ members = [
     "crates/bridle-core",
     "crates/bridle-store",
     "crates/bridle-plugin",
+    "crates/bridle-intel",
     "crates/bridle-rpc",
     "crates/bridled",
     "crates/bridle",
@@ -17,6 +18,7 @@ license = "MIT OR Apache-2.0"
 [workspace.dependencies]
 async-trait = "0.1"
 bridle-core = { path = "crates/bridle-core" }
+bridle-intel = { path = "crates/bridle-intel" }
 bridle-plugin = { path = "crates/bridle-plugin" }
 bridle-rpc = { path = "crates/bridle-rpc" }
 bridle-store = { path = "crates/bridle-store" }

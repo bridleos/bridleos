@@ -90,7 +90,69 @@ enabled = true
     let status = call_daemon(&sock, "daemon.status", json!({})).await.unwrap();
     assert_eq!(status["mounted_projects"][0]["name"], "my-songs");
 
-    // 4. Unmount and shut down cleanly.
+    // 4. Compact turns into embedded libSQL synopsis and search via vector + FTS5.
+    let compact = call_daemon(
+        &sock,
+        "memory.compact",
+        json!({ "path": project_dir.display().to_string(), "limit": 10 }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(compact["compacted"]["turns_compacted"], 1);
+
+    let search = call_daemon(
+        &sock,
+        "memory.search",
+        json!({ "path": project_dir.display().to_string(), "query": "sunrise song render", "mode": "vector" }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(search["hits"].as_array().unwrap().len(), 1);
+
+    // 5. Route an input via the offline-first ModelRouter.
+    let route = call_daemon(
+        &sock,
+        "intel.route",
+        json!({ "input": "transpose music chords" }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(route["task_type"], "music");
+
+    // 6. Start, list, and stop a supervised background process.
+    let started = call_daemon(
+        &sock,
+        "process.start",
+        json!({
+            "path": project_dir.display().to_string(),
+            "name": "watcher",
+            "program": "python3",
+            "args": ["-c", "import time; time.sleep(30)"]
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(started["running"], true);
+
+    let plist = call_daemon(
+        &sock,
+        "process.list",
+        json!({ "path": project_dir.display().to_string() }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(plist["processes"].as_array().unwrap().len(), 1);
+
+    let stopped = call_daemon(
+        &sock,
+        "process.stop",
+        json!({ "path": project_dir.display().to_string(), "name": "watcher" }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(stopped["stopped"], true);
+
+    // 7. Unmount and shut down cleanly.
     let unmount = call_daemon(
         &sock,
         "project.unmount",

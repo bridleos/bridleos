@@ -93,6 +93,7 @@ pub struct PluginMeta {
 #[serde(rename_all = "kebab-case")]
 pub enum RuntimeKind {
     RpcStdio,
+    McpStdio,
     Wasm,
 }
 

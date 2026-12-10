@@ -7,6 +7,7 @@ description = "Headless Bridle microkernel daemon."
 
 [dependencies]
 bridle-core.workspace = true
+bridle-intel.workspace = true
 bridle-plugin.workspace = true
 bridle-rpc.workspace = true
 bridle-store.workspace = true

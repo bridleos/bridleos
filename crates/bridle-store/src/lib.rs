@@ -7,8 +7,10 @@
 
 pub mod error;
 pub mod global;
+pub mod memory;
 pub mod project;
 
 pub use error::{Result, StoreError};
 pub use global::{GlobalStore, ProjectRecord};
+pub use memory::{EMBEDDING_DIM, MemoryHit, TurnRecord};
 pub use project::{PluginSnapshot, ProjectStore};

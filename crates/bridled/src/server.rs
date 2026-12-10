@@ -4,7 +4,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use bridle_core::{Capability, Context};
-use bridle_plugin::{PluginManager, ProjectManifest, ReloadOutcome, plugin_contract};
+use bridle_intel::{Embedder, HybridClassifier, LocalHashEmbedder, ModelRouter, compact_recent_turns};
+use bridle_plugin::{PluginManager, ProcessSupervisor, ProjectManifest, ReloadOutcome, plugin_contract};
 use bridle_rpc::{RpcRequest, RpcResponse};
 use bridle_store::{GlobalStore, ProjectStore};
 use serde_json::{Value, json};
@@ -18,12 +19,15 @@ struct MountedProject {
     project_ctx: Context,
     store: Arc<ProjectStore>,
     plugins: PluginManager,
+    supervisor: ProcessSupervisor,
 }
 
 /// Core state owned by `bridled`.
 pub struct Daemon {
     root_ctx: Context,
     global_store: GlobalStore,
+    embedder: LocalHashEmbedder,
+    router: ModelRouter,
     started_at: Instant,
     projects: RwLock<HashMap<PathBuf, MountedProject>>,
     shutdown_tx: watch::Sender<bool>,
@@ -38,6 +42,8 @@ impl Daemon {
         Ok(Arc::new(Self {
             root_ctx: Context::root(),
             global_store,
+            embedder: LocalHashEmbedder,
+            router: ModelRouter::new(Arc::new(HybridClassifier::from_env())),
             started_at: Instant::now(),
             projects: RwLock::new(HashMap::new()),
             shutdown_tx,
@@ -52,6 +58,8 @@ impl Daemon {
         Ok(Arc::new(Self {
             root_ctx: Context::root(),
             global_store,
+            embedder: LocalHashEmbedder,
+            router: ModelRouter::new(Arc::new(HybridClassifier::offline_only())),
             started_at: Instant::now(),
             projects: RwLock::new(HashMap::new()),
             shutdown_tx,
@@ -68,6 +76,7 @@ impl Daemon {
             guard.drain().map(|(_, v)| v).collect()
         };
         for p in projects {
+            p.supervisor.stop_all().await;
             p.plugins.dispose_all().await;
             p.project_ctx.dispose().await;
         }
@@ -97,6 +106,12 @@ impl Daemon {
             "plugin.rollback" => self.handle_plugin_rollback(params).await,
             "plugin.contract" => Ok(plugin_contract()),
             "command.run" => self.handle_command_run(params).await,
+            "memory.compact" => self.handle_memory_compact(params).await,
+            "memory.search" => self.handle_memory_search(params).await,
+            "intel.route" => self.handle_intel_route(params).await,
+            "process.start" => self.handle_process_start(params).await,
+            "process.stop" => self.handle_process_stop(params).await,
+            "process.list" => self.handle_process_list(params).await,
             _ => Err((-32601, format!("unknown method: {method}"))),
         }
     }
@@ -163,6 +178,7 @@ impl Daemon {
             .fork(format!("project:{}", manifest.project.name))
             .map_err(|e| (-32000, e.to_string()))?;
         let manager = PluginManager::new(project_ctx.clone(), store.clone());
+        let supervisor = ProcessSupervisor::new(project_ctx.clone());
 
         let mut results = Vec::new();
         for pref in manifest.plugins.iter().filter(|p| p.enabled) {
@@ -202,6 +218,7 @@ impl Daemon {
                 project_ctx,
                 store,
                 plugins: manager,
+                supervisor,
             },
         );
 
@@ -217,6 +234,7 @@ impl Daemon {
         let removed = self.projects.write().await.remove(&path);
         match removed {
             Some(proj) => {
+                proj.supervisor.stop_all().await;
                 proj.plugins.dispose_all().await;
                 proj.project_ctx.dispose().await;
                 Ok(json!({ "unmounted": proj.name, "path": path.display().to_string() }))
@@ -318,6 +336,108 @@ impl Daemon {
             .await;
 
         result.map_err(|e| (-32000, e.to_string()))
+    }
+
+    async fn handle_memory_compact(&self, params: Value) -> Result<Value, (i64, String)> {
+        let path = canonical_project_path(&params)?;
+        let limit = params.get("limit").and_then(Value::as_i64).unwrap_or(20);
+        let projects = self.projects.read().await;
+        let proj = projects
+            .get(&path)
+            .ok_or_else(|| (-32004, format!("project not mounted: {}", path.display())))?;
+
+        let summary = compact_recent_turns(&proj.store, &self.embedder, limit)
+            .await
+            .map_err(|e| (-32000, e.to_string()))?;
+        Ok(json!({ "compacted": summary }))
+    }
+
+    async fn handle_memory_search(&self, params: Value) -> Result<Value, (i64, String)> {
+        let path = canonical_project_path(&params)?;
+        let query = require_str(&params, "query")?;
+        let mode = params.get("mode").and_then(Value::as_str).unwrap_or("vector");
+        let limit = params.get("limit").and_then(Value::as_i64).unwrap_or(5);
+
+        let projects = self.projects.read().await;
+        let proj = projects
+            .get(&path)
+            .ok_or_else(|| (-32004, format!("project not mounted: {}", path.display())))?;
+
+        let hits = if mode == "fts" {
+            proj.store
+                .search_synopses_fts(query, limit)
+                .await
+                .map_err(|e| (-32000, e.to_string()))?
+        } else {
+            let q_vec = self.embedder.embed(query).await;
+            proj.store
+                .search_synopses_vector(&q_vec, limit)
+                .await
+                .map_err(|e| (-32000, e.to_string()))?
+        };
+        Ok(json!({ "mode": mode, "hits": hits }))
+    }
+
+    async fn handle_intel_route(&self, params: Value) -> Result<Value, (i64, String)> {
+        let input = require_str(&params, "input")?;
+        let decision = self
+            .router
+            .route(input)
+            .await
+            .map_err(|e| (-32000, e.to_string()))?;
+        Ok(serde_json::to_value(decision).unwrap_or(Value::Null))
+    }
+
+    async fn handle_process_start(&self, params: Value) -> Result<Value, (i64, String)> {
+        let path = canonical_project_path(&params)?;
+        let name = require_str(&params, "name")?;
+        let program = require_str(&params, "program")?;
+        let args: Vec<String> = params
+            .get("args")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let projects = self.projects.read().await;
+        let proj = projects
+            .get(&path)
+            .ok_or_else(|| (-32004, format!("project not mounted: {}", path.display())))?;
+
+        let info = proj
+            .supervisor
+            .start(name, program, &args, &path)
+            .await
+            .map_err(|e| (-32000, e.to_string()))?;
+        Ok(serde_json::to_value(info).unwrap_or(Value::Null))
+    }
+
+    async fn handle_process_stop(&self, params: Value) -> Result<Value, (i64, String)> {
+        let path = canonical_project_path(&params)?;
+        let name = require_str(&params, "name")?;
+        let projects = self.projects.read().await;
+        let proj = projects
+            .get(&path)
+            .ok_or_else(|| (-32004, format!("project not mounted: {}", path.display())))?;
+        let stopped = proj
+            .supervisor
+            .stop(name)
+            .await
+            .map_err(|e| (-32000, e.to_string()))?;
+        Ok(json!({ "name": name, "stopped": stopped }))
+    }
+
+    async fn handle_process_list(&self, params: Value) -> Result<Value, (i64, String)> {
+        let path = canonical_project_path(&params)?;
+        let projects = self.projects.read().await;
+        let proj = projects
+            .get(&path)
+            .ok_or_else(|| (-32004, format!("project not mounted: {}", path.display())))?;
+        let list = proj.supervisor.list().await;
+        Ok(json!({ "processes": list }))
     }
 }
 
