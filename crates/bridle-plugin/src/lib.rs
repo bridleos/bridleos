@@ -11,7 +11,9 @@ pub mod supervisor;
 
 pub use author::{ValidationReport, plugin_contract, scaffold_python_plugin, validate_plugin_dir};
 pub use error::{PluginError, Result};
-pub use manager::{CompositeRuntime, PluginManager, ReloadOutcome};
+pub use manager::{
+    CompositeRuntime, MutationOutcome, PluginInspection, PluginManager, ReloadOutcome,
+};
 pub use manifest::{
     CapabilitiesConfig, CommandSpec, IntelligenceConfig, PluginManifest, PluginMeta,
     ProjectManifest, ProjectMeta, ProjectPluginRef, RuntimeConfig, RuntimeKind, ViewSpec,

@@ -152,7 +152,59 @@ enabled = true
     .unwrap();
     assert_eq!(stopped["stopped"], true);
 
-    // 7. Unmount and shut down cleanly.
+    // 7. Phase 4: inspect plugin, reject broken atomic mutation, predict shadow trace, export JSONL, check rhythm.
+    let inspected = call_daemon(
+        &sock,
+        "plugin.inspect",
+        json!({ "path": project_dir.display().to_string(), "plugin_id": "song-to-html" }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(inspected["plugin_id"], "song-to-html");
+    assert!(inspected["files"]["main.py"].as_str().unwrap().contains("render_song_html"));
+
+    // Broken patch must be rejected in staging without touching disk or the live plugin.
+    let bad_mutate = call_daemon(
+        &sock,
+        "plugin.mutate",
+        json!({
+            "path": project_dir.display().to_string(),
+            "plugin_id": "song-to-html",
+            "files": { "main.py": "broken syntax (((" }
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(bad_mutate["status"], "validation_failed");
+
+    let pred = call_daemon(
+        &sock,
+        "trace.predict",
+        json!({ "path": project_dir.display().to_string(), "input": "song.render sunrise" }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(pred["prediction"]["command"], "song.render");
+
+    let exported = call_daemon(
+        &sock,
+        "trace.export",
+        json!({ "path": project_dir.display().to_string() }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(exported["exported_traces"], 1);
+
+    let rhythm = call_daemon(
+        &sock,
+        "rhythm.summary",
+        json!({ "path": project_dir.display().to_string() }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(rhythm["top_commands"][0]["command"], "song.render");
+
+    // 8. Unmount and shut down cleanly.
     let unmount = call_daemon(
         &sock,
         "project.unmount",

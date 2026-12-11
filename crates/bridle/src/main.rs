@@ -74,6 +74,16 @@ enum Commands {
     },
     /// Classify an input and route it to the best local or cloud model.
     Route { input: String },
+    /// Cactus Needle shadow predictions, feedback, and LoRA JSONL training export.
+    Trace {
+        #[command(subcommand)]
+        action: TraceCommands,
+    },
+    /// View per-project user rhythm, top command habits, and LoRA adapters.
+    Rhythm {
+        #[arg(long, default_value = ".")]
+        path: PathBuf,
+    },
     /// Supervise background project processes (dev servers, engines, watchers).
     Process {
         #[command(subcommand)]
@@ -120,6 +130,20 @@ enum PluginCommands {
         #[arg(long, default_value = ".")]
         path: PathBuf,
     },
+    /// Inspect an active plugin's files, grants, and latest snapshot.
+    Inspect {
+        plugin_id: String,
+        #[arg(long, default_value = ".")]
+        path: PathBuf,
+    },
+    /// Atomically stage, validate, and hot-reload file patches (JSON object {path: content}).
+    Mutate {
+        plugin_id: String,
+        #[arg(long)]
+        files_json: String,
+        #[arg(long, default_value = ".")]
+        path: PathBuf,
+    },
     /// Scaffold a new runnable Python rpc-stdio plugin.
     Scaffold {
         dir: PathBuf,
@@ -151,6 +175,32 @@ enum MemoryCommands {
         #[arg(long, default_value = "vector")]
         mode: String,
         #[arg(long, default_value_t = 5)]
+        limit: i64,
+        #[arg(long, default_value = ".")]
+        path: PathBuf,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum TraceCommands {
+    /// Run Cactus Needle shadow-mode prediction against curated traces.
+    Predict {
+        input: String,
+        #[arg(long, default_value = ".")]
+        path: PathBuf,
+    },
+    /// Label a trace (`accepted`, `undone`, or `corrected`).
+    Feedback {
+        trace_id: i64,
+        feedback: String,
+        #[arg(long, default_value = ".")]
+        path: PathBuf,
+    },
+    /// Export curated traces to a `cactus finetune`-ready JSONL file.
+    Export {
+        #[arg(long)]
+        output: Option<PathBuf>,
+        #[arg(long, default_value_t = 500)]
         limit: i64,
         #[arg(long, default_value = ".")]
         path: PathBuf,
@@ -366,6 +416,35 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .await?;
                 print_json(&res);
             }
+            PluginCommands::Inspect { plugin_id, path } => {
+                ensure_daemon_running(&socket, cli.no_autostart).await?;
+                let res = call_daemon(
+                    &socket,
+                    "plugin.inspect",
+                    json!({ "path": resolve_path(&path), "plugin_id": plugin_id }),
+                )
+                .await?;
+                print_json(&res);
+            }
+            PluginCommands::Mutate {
+                plugin_id,
+                files_json,
+                path,
+            } => {
+                ensure_daemon_running(&socket, cli.no_autostart).await?;
+                let files: Value = serde_json::from_str(&files_json)?;
+                let res = call_daemon(
+                    &socket,
+                    "plugin.mutate",
+                    json!({
+                        "path": resolve_path(&path),
+                        "plugin_id": plugin_id,
+                        "files": files,
+                    }),
+                )
+                .await?;
+                print_json(&res);
+            }
             PluginCommands::Scaffold {
                 dir,
                 id,
@@ -421,6 +500,59 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Commands::Route { input } => {
             ensure_daemon_running(&socket, cli.no_autostart).await?;
             let res = call_daemon(&socket, "intel.route", json!({ "input": input })).await?;
+            print_json(&res);
+        }
+        Commands::Trace { action } => match action {
+            TraceCommands::Predict { input, path } => {
+                ensure_daemon_running(&socket, cli.no_autostart).await?;
+                let res = call_daemon(
+                    &socket,
+                    "trace.predict",
+                    json!({ "path": resolve_path(&path), "input": input }),
+                )
+                .await?;
+                print_json(&res);
+            }
+            TraceCommands::Feedback {
+                trace_id,
+                feedback,
+                path,
+            } => {
+                ensure_daemon_running(&socket, cli.no_autostart).await?;
+                let res = call_daemon(
+                    &socket,
+                    "trace.feedback",
+                    json!({
+                        "path": resolve_path(&path),
+                        "trace_id": trace_id,
+                        "feedback": feedback,
+                    }),
+                )
+                .await?;
+                print_json(&res);
+            }
+            TraceCommands::Export {
+                output,
+                limit,
+                path,
+            } => {
+                ensure_daemon_running(&socket, cli.no_autostart).await?;
+                let mut params = json!({ "path": resolve_path(&path), "limit": limit });
+                if let Some(out) = output {
+                    params["output"] = json!(out.display().to_string());
+                }
+                let res = call_daemon(&socket, "trace.export", params).await?;
+                print_json(&res);
+            }
+        },
+        Commands::Rhythm { path } => {
+            ensure_daemon_running(&socket, cli.no_autostart).await?;
+            let res = call_daemon(
+                &socket,
+                "rhythm.summary",
+                json!({ "path": resolve_path(&path) }),
+            )
+            .await?;
             print_json(&res);
         }
         Commands::Process { action } => match action {

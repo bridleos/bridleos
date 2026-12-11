@@ -8,6 +8,7 @@ use serde_json::Value;
 
 use crate::error::{Result, StoreError};
 use crate::memory::{self, MEMORY_MIGRATIONS, MemoryHit, TurnRecord};
+use crate::traces::{self, AdapterRecord, CommandHabit, TRACE_MIGRATIONS, ToolTrace};
 
 const PROJECT_MIGRATIONS: &str = r#"
 CREATE TABLE IF NOT EXISTS plugin_grants (
@@ -85,6 +86,7 @@ impl ProjectStore {
         let conn = db.connect()?;
         conn.execute_batch(PROJECT_MIGRATIONS).await?;
         conn.execute_batch(MEMORY_MIGRATIONS).await?;
+        conn.execute_batch(TRACE_MIGRATIONS).await?;
         Ok(Self { _db: db, conn })
     }
 
@@ -93,6 +95,7 @@ impl ProjectStore {
         let conn = db.connect()?;
         conn.execute_batch(PROJECT_MIGRATIONS).await?;
         conn.execute_batch(MEMORY_MIGRATIONS).await?;
+        conn.execute_batch(TRACE_MIGRATIONS).await?;
         Ok(Self { _db: db, conn })
     }
 
@@ -323,6 +326,61 @@ impl ProjectStore {
 
     pub async fn list_recent_turns(&self, limit: i64) -> Result<Vec<TurnRecord>> {
         memory::list_recent_turns(&self.conn, limit).await
+    }
+
+    // --- Interaction Traces, Habits & LoRA Adapters (Phase 4) ---
+
+    pub async fn record_trace(
+        &self,
+        input_text: &str,
+        predicted_cmd: Option<&str>,
+        actual_cmd: &str,
+        args: &Value,
+        confidence: f64,
+        feedback: &str,
+    ) -> Result<i64> {
+        traces::record_trace(
+            &self.conn,
+            input_text,
+            predicted_cmd,
+            actual_cmd,
+            args,
+            confidence,
+            feedback,
+        )
+        .await
+    }
+
+    pub async fn set_trace_feedback(&self, trace_id: i64, feedback: &str) -> Result<()> {
+        traces::set_trace_feedback(&self.conn, trace_id, feedback).await
+    }
+
+    pub async fn list_curated_traces(&self, limit: i64) -> Result<Vec<ToolTrace>> {
+        traces::list_curated_traces(&self.conn, limit).await
+    }
+
+    pub async fn command_habits(&self, limit: i64) -> Result<Vec<CommandHabit>> {
+        traces::command_habits(&self.conn, limit).await
+    }
+
+    pub async fn register_adapter(
+        &self,
+        name: &str,
+        version: &str,
+        artifact_path: &str,
+        trace_count: i64,
+        accuracy: f64,
+    ) -> Result<i64> {
+        traces::register_adapter(&self.conn, name, version, artifact_path, trace_count, accuracy)
+            .await
+    }
+
+    pub async fn activate_adapter(&self, adapter_id: i64) -> Result<()> {
+        traces::activate_adapter(&self.conn, adapter_id).await
+    }
+
+    pub async fn list_adapters(&self) -> Result<Vec<AdapterRecord>> {
+        traces::list_adapters(&self.conn).await
     }
 }
 

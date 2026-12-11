@@ -1,10 +1,13 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
 use bridle_core::{Capability, Context};
-use bridle_intel::{Embedder, HybridClassifier, LocalHashEmbedder, ModelRouter, compact_recent_turns};
+use bridle_intel::{
+    Embedder, HybridClassifier, LocalHashEmbedder, ModelRouter, NeedlePredictor,
+    compact_recent_turns,
+};
 use bridle_plugin::{PluginManager, ProcessSupervisor, ProjectManifest, ReloadOutcome, plugin_contract};
 use bridle_rpc::{RpcRequest, RpcResponse};
 use bridle_store::{GlobalStore, ProjectStore};
@@ -28,6 +31,7 @@ pub struct Daemon {
     global_store: GlobalStore,
     embedder: LocalHashEmbedder,
     router: ModelRouter,
+    needle: NeedlePredictor,
     started_at: Instant,
     projects: RwLock<HashMap<PathBuf, MountedProject>>,
     shutdown_tx: watch::Sender<bool>,
@@ -44,6 +48,7 @@ impl Daemon {
             global_store,
             embedder: LocalHashEmbedder,
             router: ModelRouter::new(Arc::new(HybridClassifier::from_env())),
+            needle: NeedlePredictor::default(),
             started_at: Instant::now(),
             projects: RwLock::new(HashMap::new()),
             shutdown_tx,
@@ -60,6 +65,7 @@ impl Daemon {
             global_store,
             embedder: LocalHashEmbedder,
             router: ModelRouter::new(Arc::new(HybridClassifier::offline_only())),
+            needle: NeedlePredictor::default(),
             started_at: Instant::now(),
             projects: RwLock::new(HashMap::new()),
             shutdown_tx,
@@ -104,11 +110,19 @@ impl Daemon {
             "plugin.reload" => self.handle_plugin_reload(params).await,
             "plugin.approve" => self.handle_plugin_approve(params).await,
             "plugin.rollback" => self.handle_plugin_rollback(params).await,
+            "plugin.inspect" => self.handle_plugin_inspect(params).await,
+            "plugin.mutate" => self.handle_plugin_mutate(params).await,
             "plugin.contract" => Ok(plugin_contract()),
             "command.run" => self.handle_command_run(params).await,
             "memory.compact" => self.handle_memory_compact(params).await,
             "memory.search" => self.handle_memory_search(params).await,
             "intel.route" => self.handle_intel_route(params).await,
+            "trace.predict" => self.handle_trace_predict(params).await,
+            "trace.feedback" => self.handle_trace_feedback(params).await,
+            "trace.export" => self.handle_trace_export(params).await,
+            "rhythm.summary" => self.handle_rhythm_summary(params).await,
+            "adapter.list" => self.handle_adapter_list(params).await,
+            "adapter.activate" => self.handle_adapter_activate(params).await,
             "process.start" => self.handle_process_start(params).await,
             "process.stop" => self.handle_process_stop(params).await,
             "process.list" => self.handle_process_list(params).await,
@@ -324,18 +338,187 @@ impl Daemon {
 
         let result = proj.plugins.call_command(command, args.clone()).await;
         let outcome_label = if result.is_ok() { "ok" } else { "error" };
+        let input_str = format!("{command} {args}");
+        let shadow = self
+            .needle
+            .predict_shadow(&proj.store, &input_str)
+            .await
+            .ok()
+            .flatten();
+        let predicted_cmd = shadow.as_ref().map(|p| p.command.as_str());
+        let confidence = shadow.as_ref().map_or(0.0, |p| f64::from(p.confidence));
+        let default_feedback = if result.is_ok() { "accepted" } else { "pending" };
+
         let _ = proj
             .store
-            .record_turn(
-                &format!("{command} {args}"),
-                None,
-                Some(command),
-                Some(outcome_label),
-                None,
+            .record_turn(&input_str, None, Some(command), Some(outcome_label), None)
+            .await;
+        let _ = proj
+            .store
+            .record_trace(
+                &input_str,
+                predicted_cmd,
+                command,
+                &args,
+                confidence,
+                default_feedback,
             )
             .await;
 
         result.map_err(|e| (-32000, e.to_string()))
+    }
+
+    async fn handle_plugin_inspect(&self, params: Value) -> Result<Value, (i64, String)> {
+        let path = canonical_project_path(&params)?;
+        let plugin_id = require_str(&params, "plugin_id")?;
+        let projects = self.projects.read().await;
+        let proj = projects
+            .get(&path)
+            .ok_or_else(|| (-32004, format!("project not mounted: {}", path.display())))?;
+        let info = proj
+            .plugins
+            .inspect(plugin_id)
+            .await
+            .map_err(|e| (-32000, e.to_string()))?;
+        Ok(serde_json::to_value(info).unwrap_or(Value::Null))
+    }
+
+    async fn handle_plugin_mutate(&self, params: Value) -> Result<Value, (i64, String)> {
+        let path = canonical_project_path(&params)?;
+        let plugin_id = require_str(&params, "plugin_id")?;
+        let files: BTreeMap<String, String> = serde_json::from_value(
+            params
+                .get("files")
+                .cloned()
+                .ok_or_else(|| (-32602, "missing 'files' map".to_string()))?,
+        )
+        .map_err(|e| (-32602, format!("invalid 'files' map: {e}")))?;
+
+        let projects = self.projects.read().await;
+        let proj = projects
+            .get(&path)
+            .ok_or_else(|| (-32004, format!("project not mounted: {}", path.display())))?;
+        let outcome = proj
+            .plugins
+            .mutate(plugin_id, files)
+            .await
+            .map_err(|e| (-32000, e.to_string()))?;
+        Ok(serde_json::to_value(outcome).unwrap_or(Value::Null))
+    }
+
+    async fn handle_trace_predict(&self, params: Value) -> Result<Value, (i64, String)> {
+        let path = canonical_project_path(&params)?;
+        let input = require_str(&params, "input")?;
+        let projects = self.projects.read().await;
+        let proj = projects
+            .get(&path)
+            .ok_or_else(|| (-32004, format!("project not mounted: {}", path.display())))?;
+        let pred = self
+            .needle
+            .predict_shadow(&proj.store, input)
+            .await
+            .map_err(|e| (-32000, e.to_string()))?;
+        Ok(json!({ "prediction": pred }))
+    }
+
+    async fn handle_trace_feedback(&self, params: Value) -> Result<Value, (i64, String)> {
+        let path = canonical_project_path(&params)?;
+        let trace_id = params
+            .get("trace_id")
+            .and_then(Value::as_i64)
+            .ok_or_else(|| (-32602, "missing integer 'trace_id'".to_string()))?;
+        let feedback = require_str(&params, "feedback")?;
+        let projects = self.projects.read().await;
+        let proj = projects
+            .get(&path)
+            .ok_or_else(|| (-32004, format!("project not mounted: {}", path.display())))?;
+        proj.store
+            .set_trace_feedback(trace_id, feedback)
+            .await
+            .map_err(|e| (-32000, e.to_string()))?;
+        Ok(json!({ "trace_id": trace_id, "feedback": feedback }))
+    }
+
+    async fn handle_trace_export(&self, params: Value) -> Result<Value, (i64, String)> {
+        let path = canonical_project_path(&params)?;
+        let limit = params.get("limit").and_then(Value::as_i64).unwrap_or(500);
+        let out_path = params
+            .get("output")
+            .and_then(Value::as_str)
+            .map(PathBuf::from)
+            .unwrap_or_else(|| path.join(".bridle/needle-train.jsonl"));
+
+        let projects = self.projects.read().await;
+        let proj = projects
+            .get(&path)
+            .ok_or_else(|| (-32004, format!("project not mounted: {}", path.display())))?;
+        let count = NeedlePredictor::export_finetune_jsonl(&proj.store, &out_path, limit)
+            .await
+            .map_err(|e| (-32000, e.to_string()))?;
+        let commands = NeedlePredictor::finetune_commands(
+            &out_path,
+            &path.join(".bridle/adapter.safetensors"),
+            &path.join(".bridle/needle-tuned.cact"),
+        );
+        Ok(json!({
+            "exported_traces": count,
+            "jsonl_path": out_path.display().to_string(),
+            "next_commands": commands,
+        }))
+    }
+
+    async fn handle_rhythm_summary(&self, params: Value) -> Result<Value, (i64, String)> {
+        let path = canonical_project_path(&params)?;
+        let projects = self.projects.read().await;
+        let proj = projects
+            .get(&path)
+            .ok_or_else(|| (-32004, format!("project not mounted: {}", path.display())))?;
+        let habits = proj
+            .store
+            .command_habits(10)
+            .await
+            .map_err(|e| (-32000, e.to_string()))?;
+        let adapters = proj
+            .store
+            .list_adapters()
+            .await
+            .map_err(|e| (-32000, e.to_string()))?;
+        Ok(json!({
+            "project": proj.name,
+            "top_commands": habits,
+            "adapters": adapters,
+        }))
+    }
+
+    async fn handle_adapter_list(&self, params: Value) -> Result<Value, (i64, String)> {
+        let path = canonical_project_path(&params)?;
+        let projects = self.projects.read().await;
+        let proj = projects
+            .get(&path)
+            .ok_or_else(|| (-32004, format!("project not mounted: {}", path.display())))?;
+        let adapters = proj
+            .store
+            .list_adapters()
+            .await
+            .map_err(|e| (-32000, e.to_string()))?;
+        Ok(json!({ "adapters": adapters }))
+    }
+
+    async fn handle_adapter_activate(&self, params: Value) -> Result<Value, (i64, String)> {
+        let path = canonical_project_path(&params)?;
+        let adapter_id = params
+            .get("adapter_id")
+            .and_then(Value::as_i64)
+            .ok_or_else(|| (-32602, "missing integer 'adapter_id'".to_string()))?;
+        let projects = self.projects.read().await;
+        let proj = projects
+            .get(&path)
+            .ok_or_else(|| (-32004, format!("project not mounted: {}", path.display())))?;
+        proj.store
+            .activate_adapter(adapter_id)
+            .await
+            .map_err(|e| (-32000, e.to_string()))?;
+        Ok(json!({ "activated": adapter_id }))
     }
 
     async fn handle_memory_compact(&self, params: Value) -> Result<Value, (i64, String)> {

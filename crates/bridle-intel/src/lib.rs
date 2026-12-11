@@ -4,11 +4,13 @@
 pub mod compactor;
 pub mod embed;
 pub mod jev;
+pub mod needle;
 pub mod router;
 
 pub use compactor::{CompactionSummary, compact_recent_turns};
 pub use embed::{Embedder, LocalHashEmbedder};
 pub use jev::{CurlJevTransport, HybridClassifier, JevClassifier, JevConfig, JevTransport};
+pub use needle::{NeedlePrediction, NeedlePredictor};
 pub use router::{ModelRouter, RouteDecision};
 
 #[cfg(test)]

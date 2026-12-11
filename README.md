@@ -34,30 +34,37 @@ Most AI harnesses are built to funnel you into a single workflow and a single cl
 - [x] [`bridle-surface`](crates/bridle-surface) local HTTP/HTML preview & adaptive workspace server (`bridle ui --open` for browser or WebView/Tauri)
 - [x] [`cactus-whistle`](plugins/cactus-whistle) local voice-input plugin (Cactus Whistle + `pw-record`/`arecord` detection)
 
-**Next (Phase 4):**
-- [ ] Cactus Needle shadow-mode tool prediction & periodic local LoRA fine-tuning from accepted traces
-- [ ] Agent-assisted live plugin mutation loop (`plugin.inspect` → `validate` → blue/green `reload`)
+**Phase 4 (Complete):**
+- [x] Cactus Needle shadow-mode tool prediction, curated feedback traces (`accepted`/`undone`/`corrected`), LoRA adapter registry, and `cactus finetune` JSONL exporter in [`bridle-store`](crates/bridle-store) & [`bridle-intel`](crates/bridle-intel)
+- [x] Agent-assisted live plugin mutation loop (`plugin.inspect` → atomic isolated staging `validate` → blue/green `plugin.mutate` with Tier 2 approval gating) in [`bridle-plugin`](crates/bridle-plugin)
+- [x] Per-project user rhythm & command habit tracking (`bridle rhythm`)
 
 ### Quickstart
 
 ```bash
-# Run all unit & end-to-end tests (18 tests, offline)
+# Run all unit & end-to-end tests (19 tests, offline)
 cargo test
 
+# Install global binaries (`bridled`, `bridle`, `bridle-tui`) into ~/.cargo/bin
+cargo install --path crates/bridled --offline --force
+cargo install --path crates/bridle --offline --force
+cargo install --path crates/bridle-tui --offline --force
+
 # Initialize any folder (auto-detects music/web-api/godot/blank & auto-starts bridled)
-cargo run -p bridle -- init ~/Projects/music/oeuvre
+bridle init ~/Projects/music/oeuvre
 
 # Launch the keyboard-driven TUI or local HTML preview surface
-cargo run -p bridle-tui -- --project ~/Projects/music/oeuvre
-cargo run -p bridle -- ui --path ~/Projects/music/oeuvre --open
+bridle-tui --project ~/Projects/music/oeuvre
+bridle ui --path ~/Projects/music/oeuvre --open
 
-# Run a plugin command, compact turns into libSQL vector memory, and search
-cargo run -p bridle -- run song.render --args '{"file": "sunrise.txt", "theme": "dark"}' --path ~/Projects/music/oeuvre
-cargo run -p bridle -- memory compact --path ~/Projects/music/oeuvre
-cargo run -p bridle -- memory search "sunrise chords" --path ~/Projects/music/oeuvre
-
-# Classify & route tasks (offline baseline; set TYPESAFE_API_KEY for Jev upgrade)
-cargo run -p bridle -- route "transpose these guitar chords"
+# Run commands, inspect/mutate plugins safely, compact vector memory, and export Needle traces
+bridle run song.render --args '{"file": "sunrise.txt", "theme": "dark"}' --path ~/Projects/music/oeuvre
+bridle plugin inspect song-to-html --path ~/Projects/music/oeuvre
+bridle memory compact --path ~/Projects/music/oeuvre
+bridle memory search "sunrise chords" --path ~/Projects/music/oeuvre
+bridle trace predict "render chords" --path ~/Projects/music/oeuvre
+bridle trace export --path ~/Projects/music/oeuvre
+bridle rhythm --path ~/Projects/music/oeuvre
 ```
 
 ---
