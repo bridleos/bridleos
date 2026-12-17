@@ -1,85 +1,47 @@
-# Bridle
+# BridleOS
 
-**An adaptive, plugin-first application that reshapes itself to fit your work—not the other way around.**
+**An adaptive, plugin-first foundation that reshapes itself to fit your work, not the other way around.**
 
-Most AI harnesses are built to funnel you into a single workflow and a single cloud API. **Bridle** flips that model: it is a tight, offline-first Rust microkernel and daemon that adapts to *each project* and *your rhythm*—whether you're rendering plain-text songs to HTML, running a web API dev server, or orchestrating a Godot game project.
+BridleOS is built around a small, offline-first Rust core that everything else plugs into. It adapts to each project and to the way you work, instead of steering you into one workflow, one interface, or one vendor's cloud.
 
----
+> **Early development.** Expect breaking changes. Capabilities are checked when a plugin loads, but plugins are not sandboxed: only run plugins you trust.
 
 ## Core Pillars
 
-- **Plugin-First Microkernel** — Inspired by Cordis, Bridle models projects and capabilities as hierarchical contexts and fibers with explicit dependency injection and deterministic LIFO cleanup.
-- **Context-Shaped Surfaces** — One headless daemon (`bridled`) drives whatever interface fits the job: CLI, TUI, voice, or a lightweight desktop GUI.
-- **Consequence-Tiered Autonomy** — Low-risk adaptations (UI views, layouts, read-only tools) apply automatically with instant snapshot/rollback; high-consequence changes (database schemas, file writes, process spawning, network access) require explicit approval.
-- **Offline-First, Cloud as an Upgrade** — Built to work locally with `libSQL` and edge models (such as Cactus Whistle & Needle), with cloud models and fast System 1 classifiers (like TypeSafe's Jev) plugged in as optional upgrades.
+- **Plugin-First Microkernel**: Inspired by Cordis, BridleOS models projects and capabilities as hierarchical contexts and fibers, with explicit dependency injection and deterministic cleanup.
+- **Context-Shaped Surfaces**: One headless daemon drives whatever interface fits the job: command line, terminal UI, browser, voice, or desktop.
+- **Consequence-Tiered Autonomy**: Low-risk adaptations apply automatically and can be rolled back. High-consequence changes require explicit approval.
+- **All These Things as Plugins**: Models, tools, interfaces, and integrations belong in plugins, so each one can be added, swapped, or left out. The core stays small and works offline.
 
----
+## Packages
 
-## Crates
+| Registry | Package | Status |
+|---|---|---|
+| crates.io | [`bridleos`](https://crates.io/crates/bridleos) | Entry point; currently re-exports the core |
+| crates.io | [`bridleos-core`](https://crates.io/crates/bridleos-core) | Microkernel primitives, imported as `bridle_core` |
+| npm | `@bridleos/*` | Reserved for JavaScript packages; none published yet |
 
-Published as [`bridleos`](crates/bridleos) (entry point) and [`bridleos-core`](crates/bridle-core) (kernel, imported as `bridle_core`). The other workspace crates are not published. Licensed under MIT or Apache-2.0. See [CONTRIBUTING.md](CONTRIBUTING.md) to contribute.
+The daemon, command line, and terminal UI are built from this repository for now.
 
----
+## Try It
 
-## Current Status
-
-**Phase 1 (Complete):**
-- [x] Cargo workspace & [`bridle-core`](crates/bridle-core) microkernel (`Context`, `Fiber`, `Disposer`, `ServiceRegistry`, `EventBus`, `PolicyGate`, and `Classifier` trait seam)
-- [x] [`bridle-store`](crates/bridle-store) (`libSQL` global & project persistence, capability grants, plugin snapshots, KV, audit log, turns)
-- [x] [`bridle-plugin`](crates/bridle-plugin) (TOML manifests, `rpc-stdio` runtime, blue/green hot-reload & rollback, `scaffold`/`validate`/`contract` authoring primitives)
-- [x] [`bridle-rpc`](crates/bridle-rpc), [`bridled`](crates/bridled) headless daemon, and [`bridleos`](crates/bridle) thin CLI (with `bridleos init` project detection & daemon auto-start)
-- [x] Reference [`song-to-html`](plugins/song-to-html) plugin (plain-text chords/lyrics → standalone HTML)
-
-**Phase 2 (Complete):**
-- [x] Vector embeddings (`F32_BLOB(64)`), FTS5 full-text search, and compacted session synopses in [`bridle-store`](crates/bridle-store)
-- [x] [`bridle-intel`](crates/bridle-intel) (offline `LocalHashEmbedder`, `ModelRouter`, turn compactor, and TypeSafe Jev `Classifier` online upgrade with automatic local fallback)
-- [x] `mcp-stdio` MCP adapter plugin runtime & `ProcessSupervisor` (LIFO-disposed background dev servers/engines) in [`bridle-plugin`](crates/bridle-plugin)
-
-**Phase 3 (Complete):**
-- [x] [`bridle-tui`](crates/bridle-tui) keyboard-driven TUI thin client (`ratatui` + `crossterm`) for plugins, hot-reload/rollback, processes, and memory search
-- [x] [`bridle-surface`](crates/bridle-surface) local HTTP/HTML preview & adaptive workspace server (`bridleos ui --open` for browser or WebView/Tauri)
-- [x] [`cactus-whistle`](plugins/cactus-whistle) local voice-input plugin (Cactus Whistle + `pw-record`/`arecord` detection)
-
-**Phase 4 (Complete):**
-- [x] Cactus Needle shadow-mode tool prediction, curated feedback traces (`accepted`/`undone`/`corrected`), LoRA adapter registry, and `cactus finetune` JSONL exporter in [`bridle-store`](crates/bridle-store) & [`bridle-intel`](crates/bridle-intel)
-- [x] Agent-assisted live plugin mutation loop (`plugin.inspect` → atomic isolated staging `validate` → blue/green `plugin.mutate` with Tier 2 approval gating) in [`bridle-plugin`](crates/bridle-plugin)
-- [x] Per-project user rhythm & command habit tracking (`bridleos rhythm`)
-
-### Quickstart
+You need a recent stable Rust toolchain. The sample plugins also need Python 3.
 
 ```bash
-# Run all unit & end-to-end tests (19 tests, offline)
-cargo test
+git clone https://github.com/bridleos/bridleos.git
+cd bridleos
+cargo install --path crates/bridled      # daemon
+cargo install --path crates/bridle       # `bridleos` command
+cargo install --path crates/bridle-tui   # terminal UI
 
-# Install global binaries (`bridled`, `bridleos`, `bridle-tui`) into ~/.cargo/bin
-cargo install --path crates/bridled --offline --force
-cargo install --path crates/bridle --offline --force
-cargo install --path crates/bridle-tui --offline --force
-
-# Initialize any folder (auto-detects music/web-api/godot/blank & auto-starts bridled)
-bridleos init ~/Projects/music/oeuvre
-
-# Launch the keyboard-driven TUI or local HTML preview surface
-bridle-tui --project ~/Projects/music/oeuvre
-bridleos ui --path ~/Projects/music/oeuvre --open
-
-# Run commands, inspect/mutate plugins safely, compact vector memory, and export Needle traces
-bridleos run song.render --args '{"file": "sunrise.txt", "theme": "dark"}' --path ~/Projects/music/oeuvre
-bridleos plugin inspect song-to-html --path ~/Projects/music/oeuvre
-bridleos memory compact --path ~/Projects/music/oeuvre
-bridleos memory search "sunrise chords" --path ~/Projects/music/oeuvre
-bridleos trace predict "render chords" --path ~/Projects/music/oeuvre
-bridleos trace export --path ~/Projects/music/oeuvre
-bridleos rhythm --path ~/Projects/music/oeuvre
+bridleos init ~/my-project               # set up a project and start the daemon
+bridle-tui --project ~/my-project        # open the terminal UI
+bridleos ui --path ~/my-project --open   # or open the browser view
+bridleos --help
 ```
 
----
+Sample plugins are in [`plugins/`](plugins).
 
-## Documentation
+## Contributing
 
-- **Vision & Philosophy**
-  - [Original Vision & Notes](docs/vision.md) — Examples, adaptive goals, and motivation
-  - [The Problem](docs/0.md) · [The Answer](docs/1.md) · [The Solution](docs/2.md) · [The Details](docs/3.md) — Foundational principles
-- **Architecture & Roadmap**
-  - [Architectural Review & Direction](docs/gemini.md) — Trade-offs, runtime choices, and phased roadmap
-  - [Phase 1 Specification](docs/phase-1-spec.md) — Microkernel primitives, capability tiers, manifests, IPC protocol, and `libSQL` schema
+See [CONTRIBUTING.md](CONTRIBUTING.md). Licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.

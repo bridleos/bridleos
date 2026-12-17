@@ -1,7 +1,7 @@
 # bridleos
 
-Entry-point crate for **Bridle**, an adaptive, plugin-first application built on
-an offline-first Rust microkernel. Early development: expect breaking changes.
+Entry-point crate for **BridleOS**, an adaptive, plugin-first foundation built on
+a small, offline-first Rust microkernel. Early development: expect breaking changes.
 
 This crate currently re-exports the kernel primitives from `bridleos-core`:
 hierarchical contexts and fibers, scoped services, an event bus, and

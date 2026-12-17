@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 readme = "README.md"
-description = "Cordis-inspired microkernel primitives, capability policy, and intelligence seams for Bridle."
+description = "Cordis-inspired microkernel primitives, capability policy, and intelligence seams for BridleOS."
 
 [lib]
 name = "bridle_core"

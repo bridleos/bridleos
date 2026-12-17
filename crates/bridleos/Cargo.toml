@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 readme = "README.md"
-description = "Adaptive, plugin-first, offline-first application microkernel (early development)."
+description = "Adaptive, plugin-first, offline-first foundation built on a small microkernel (early development)."
 
 [dependencies]
 bridle-core.workspace = true

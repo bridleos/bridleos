@@ -1,15 +1,15 @@
-# Contributing to Bridle
+# Contributing to BridleOS
 
 Thanks for helping out. For anything larger than a small fix, please open an issue first.
 
 ## Before you submit
 
 - Run `cargo test --workspace` and keep the build free of warnings.
-- Update `README.md` when you change features, crates, or CLI usage.
+- Update `README.md` when you change published packages, setup steps, or CLI usage.
 
 ## License
 
-Bridle is dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at the user's
+BridleOS is dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at the user's
 option. Unless you state otherwise, any contribution you intentionally submit for inclusion is
 licensed the same way, without additional terms or conditions.
 

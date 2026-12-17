@@ -1,7 +1,8 @@
-# Agent Guidelines for Bridle
+# Agent Guidelines for BridleOS
 
 ## Documentation Maintenance
-- **Keep `README.md` up to date:** Whenever you add a new crate, implement a new feature, complete a roadmap milestone, or change architecture/CLI usage, update `README.md` (status checklist, quickstart, and doc links) in the same change so it stays an accurate, high-level brochure for the project.
+- **Keep `README.md` current and general:** It is a high-level brochure. Update it when published packages, setup steps, or CLI usage change. Do not add roadmaps, status checklists, or to-do lists.
+- **Docs describe the current state:** Anything added under `docs/` must describe how the project works today. Plans and design notes live outside this repository.
 
 ## Architectural Principles
 - **Offline-first, cloud as an upgrade:** Core functionality must run locally without internet access; cloud models and classifiers (e.g., TypeSafe Jev, frontier LLMs) sit behind kernel traits as optional upgrades.
