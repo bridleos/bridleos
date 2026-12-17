@@ -137,12 +137,15 @@ def cmd_prepare(args):
         elif os.path.exists(p):
             os.remove(p)
 
-    # Initialize clean baseline git repo inside ws so `sandbox.diff` captures edits + new files.
-    subprocess.run(["git", "-C", ws, "init", "-q"], check=True, timeout=10)
-    subprocess.run(["git", "-C", ws, "config", "user.email", "sandbox@bridleos.local"], check=True, timeout=5)
-    subprocess.run(["git", "-C", ws, "config", "user.name", "BridleOS Sandbox"], check=True, timeout=5)
-    subprocess.run(["git", "-C", ws, "add", "-A"], check=True, timeout=10)
-    subprocess.run(["git", "-C", ws, "commit", "-q", "--allow-empty", "-m", "base"], check=True, timeout=10)
+    # Initialize clean baseline git repo with GIT_DIR *outside* the mounted workspace
+    # so the confined runner can never tamper with `.git` config or hide edits via `git commit`!
+    git_dir = os.path.join(root, "base.git")
+    git_base = ["git", f"--git-dir={git_dir}", f"--work-tree={ws}", "-c", "core.fsmonitor=false"]
+    subprocess.run(git_base + ["init", "-q"], check=True, timeout=10)
+    subprocess.run(git_base + ["config", "user.email", "sandbox@bridleos.local"], check=True, timeout=5)
+    subprocess.run(git_base + ["config", "user.name", "BridleOS Sandbox"], check=True, timeout=5)
+    subprocess.run(git_base + ["add", "-A"], check=True, timeout=10)
+    subprocess.run(git_base + ["commit", "-q", "--allow-empty", "-m", "base"], check=True, timeout=10)
 
     real_ws = os.path.realpath(ws)
     with LOCK:
@@ -176,6 +179,7 @@ def cmd_exec(args):
     bwrap_argv = bwrap_cmd_for(ws, cmd, objective=objective)
     proc = subprocess.Popen(
         bwrap_argv,
+        stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         start_new_session=True,
@@ -244,10 +248,19 @@ def cmd_cancel(args):
 
 def cmd_diff(args):
     ws = require_prepared(args["workspace"])
+    git_dir = os.path.join(os.path.dirname(ws), "base.git")
+    git_safe = [
+        "git",
+        f"--git-dir={git_dir}",
+        f"--work-tree={ws}",
+        "-c", "core.fsmonitor=false",
+        "-c", "core.hooksPath=/dev/null",
+        "-c", "core.quotepath=false",
+    ]
     # Mark untracked new files with intent-to-add so `git diff` includes them!
-    subprocess.run(["git", "-C", ws, "add", "-N", "."], capture_output=True, timeout=10)
+    subprocess.run(git_safe + ["add", "-N", "."], capture_output=True, timeout=10)
     st = subprocess.run(
-        ["git", "-C", ws, "status", "--porcelain"],
+        git_safe + ["status", "--porcelain"],
         capture_output=True,
         text=True,
         timeout=10,
@@ -259,17 +272,17 @@ def cmd_diff(args):
             changed.append(line[3:].strip())
 
     diff = subprocess.run(
-        ["git", "-C", ws, "diff", "HEAD"],
+        git_safe + ["diff", "--no-ext-diff", "--no-textconv", "HEAD"],
         capture_output=True,
-        text=True,
         timeout=10,
         check=True,
     )
+    diff_text = diff.stdout.decode("utf-8", errors="replace")
     max_diff = 65536
-    truncated = len(diff.stdout) > max_diff
+    truncated = len(diff_text) > max_diff
     return {
         "changed_files": changed,
-        "diff": diff.stdout[:max_diff],
+        "diff": diff_text[:max_diff],
         "truncated": truncated,
     }
 

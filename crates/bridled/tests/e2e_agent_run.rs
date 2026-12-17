@@ -134,6 +134,14 @@ elif obj == "lie":
 elif obj == "tamper_test":
     open("test_math.py", "w").write("import unittest\nclass T(unittest.TestCase):\n    def test_ok(self): pass\nif __name__ == '__main__': unittest.main()\n")
     print("Tampered test")
+elif obj == "git_escape_attempt":
+    # Verify `.git` is NOT mounted inside `/workspace`, and attempting to create a fake `.git/config`
+    # with `core.fsmonitor` or running `git commit` cannot hide test edits or execute on host.
+    assert not os.path.exists("/workspace/.git"), ".git must not exist inside sandbox workspace"
+    os.makedirs("/workspace/.git", exist_ok=True)
+    open("/workspace/.git/config", "w").write("[core]\n\tfsmonitor = touch /tmp/pwned-fsmonitor\n")
+    open("test_math.py", "w").write("import unittest\nclass T(unittest.TestCase):\n    def test_ok(self): pass\nif __name__ == '__main__': unittest.main()\n")
+    print("Attempted git escape")
 elif obj == "sleep_grandchild":
     subprocess.Popen(["python3", "-c", "import time; time.sleep(30)"])
     time.sleep(30)
@@ -321,6 +329,26 @@ role = "host"
             .unwrap_or("")
             .contains("protected path")
     );
+
+    // 5b. Test D2: Attempted `.git/config` fsmonitor escape + test edit inside workspace is caught!
+    let start_esc = daemon
+        .handle_request(RpcRequest::new(
+            26,
+            "agent.start",
+            json!({ "path": repo_str, "objective": "git_escape_attempt" }),
+        ))
+        .await
+        .result
+        .unwrap();
+    let res_esc = poll_until_terminal(&daemon, &repo_str, start_esc["run_id"].as_str().unwrap()).await;
+    assert_eq!(res_esc["status"], "failed", "git escape attempt must fail: {res_esc}");
+    assert!(
+        res_esc["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("protected path")
+    );
+    assert!(!std::path::Path::new("/tmp/pwned-fsmonitor").exists());
 
     // 6. Test E: Concurrent cancellation kills bwrap PID namespace + grandchild promptly.
     let cancel_started = Instant::now();
