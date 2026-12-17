@@ -3,6 +3,7 @@ name = "bridle"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish = false
 description = "Thin CLI client for the Bridle daemon."
 
 [dependencies]

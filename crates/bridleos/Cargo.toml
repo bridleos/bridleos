@@ -1,0 +1,11 @@
+[package]
+name = "bridleos"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+description = "Adaptive, plugin-first, offline-first application microkernel (early development)."
+
+[dependencies]
+bridle-core.workspace = true

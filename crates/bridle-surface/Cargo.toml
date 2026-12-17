@@ -3,6 +3,7 @@ name = "bridle-surface"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish = false
 description = "Lightweight local HTTP/HTML preview and adaptive panel server for Bridle."
 
 [dependencies]

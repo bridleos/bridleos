@@ -3,6 +3,7 @@ name = "bridle-intel"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish = false
 description = "Offline-first embeddings, smart model routing, turn compaction, and TypeSafe Jev classifier upgrade for Bridle."
 
 [dependencies]

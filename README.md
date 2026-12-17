@@ -15,6 +15,12 @@ Most AI harnesses are built to funnel you into a single workflow and a single cl
 
 ---
 
+## Crates
+
+Published as [`bridleos`](crates/bridleos) (entry point) and [`bridleos-core`](crates/bridle-core) (kernel, imported as `bridle_core`). The other workspace crates are not published. Licensed under MIT or Apache-2.0.
+
+---
+
 ## Current Status
 
 **Phase 1 (Complete):**

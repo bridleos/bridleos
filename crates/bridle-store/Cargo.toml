@@ -3,6 +3,7 @@ name = "bridle-store"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish = false
 description = "Local-first libSQL persistence layer for Bridle global and project state."
 
 [dependencies]

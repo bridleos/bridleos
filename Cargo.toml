@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = [
+    "crates/bridleos",
     "crates/bridle-core",
     "crates/bridle-store",
     "crates/bridle-plugin",
@@ -16,10 +17,11 @@ members = [
 version = "0.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
+repository = "https://github.com/bridleos/bridleos"
 
 [workspace.dependencies]
 async-trait = "0.1"
-bridle-core = { path = "crates/bridle-core" }
+bridle-core = { package = "bridleos-core", version = "0.1.0", path = "crates/bridle-core" }
 bridle-intel = { path = "crates/bridle-intel" }
 bridle-plugin = { path = "crates/bridle-plugin" }
 bridle-rpc = { path = "crates/bridle-rpc" }

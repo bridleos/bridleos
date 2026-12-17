@@ -3,6 +3,7 @@ name = "bridle-plugin"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish = false
 description = "Plugin manifest parsing, rpc-stdio runtime, blue/green hot-reload, and authoring primitives for Bridle."
 
 [dependencies]

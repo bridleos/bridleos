@@ -3,6 +3,7 @@ name = "bridle-tui"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish = false
 description = "Keyboard-driven TUI thin client for the Bridle daemon."
 
 [dependencies]
