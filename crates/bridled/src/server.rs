@@ -95,6 +95,11 @@ impl EventLog {
     }
 }
 
+struct ActiveRunHandle {
+    cancel_tx: watch::Sender<bool>,
+    join: tokio::task::JoinHandle<()>,
+}
+
 struct MountedProject {
     name: String,
     manifest: ProjectManifest,
@@ -103,7 +108,7 @@ struct MountedProject {
     plugins: Arc<PluginManager>,
     supervisor: ProcessSupervisor,
     api_surface: RwLock<Option<SurfaceHandle>>,
-    active_runs: Arc<RwLock<HashMap<String, watch::Sender<bool>>>>,
+    active_runs: Arc<RwLock<HashMap<String, ActiveRunHandle>>>,
 }
 
 /// Core state owned by `bridled`.
@@ -188,8 +193,16 @@ impl Daemon {
             guard.drain().map(|(_, v)| v).collect()
         };
         for p in projects {
-            for (_, tx) in p.active_runs.write().await.drain() {
-                let _ = tx.send(true);
+            let handles: Vec<ActiveRunHandle> = p
+                .active_runs
+                .write()
+                .await
+                .drain()
+                .map(|(_, h)| h)
+                .collect();
+            for h in handles {
+                let _ = h.cancel_tx.send(true);
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(3), h.join).await;
             }
             if let Some(surf) = p.api_surface.write().await.take() {
                 surf.shutdown();
@@ -239,6 +252,8 @@ impl Daemon {
             "agent.result" => self.handle_agent_result(params).await,
             "agent.events" => self.handle_agent_events(params).await,
             "agent.cancel" => self.handle_agent_cancel(params).await,
+            "agent.approve" | "agent.resume" => self.handle_agent_approve(params).await,
+            "agent.deny" => self.handle_agent_deny(params).await,
             "memory.compact" => self.handle_memory_compact(params).await,
             "memory.search" => self.handle_memory_search(params).await,
             "intel.route" => self.handle_intel_route(params).await,
@@ -468,8 +483,16 @@ impl Daemon {
         let removed = self.projects.write().await.remove(&path);
         match removed {
             Some(proj) => {
-                for (_, tx) in proj.active_runs.write().await.drain() {
-                    let _ = tx.send(true);
+                let handles: Vec<ActiveRunHandle> = proj
+                    .active_runs
+                    .write()
+                    .await
+                    .drain()
+                    .map(|(_, h)| h)
+                    .collect();
+                for h in handles {
+                    let _ = h.cancel_tx.send(true);
+                    let _ = tokio::time::timeout(std::time::Duration::from_secs(3), h.join).await;
                 }
                 if let Some(surf) = proj.api_surface.write().await.take() {
                     surf.shutdown();
@@ -687,48 +710,52 @@ impl Daemon {
     async fn handle_agent_start(&self, params: Value) -> Result<Value, (i64, String)> {
         let path = canonical_project_path(&params)?;
         let objective = require_str(&params, "objective")?.to_string();
+
+        // Security: never allow untrusted RPC callers to supply arbitrary runner/verify argv.
+        if params.get("runner_cmd").is_some() || params.get("verify_cmd").is_some() {
+            return Err((
+                -32602,
+                "runner_cmd and verify_cmd must be configured in bridle.toml [agent], not supplied via RPC"
+                    .into(),
+            ));
+        }
+
         let idempotency_key = params
             .get("idempotency_key")
             .and_then(Value::as_str)
             .map(ToOwned::to_owned);
-        let runner_cmd: Vec<String> = serde_json::from_value(
-            params
-                .get("runner_cmd")
-                .cloned()
-                .ok_or_else(|| (-32602, "missing 'runner_cmd' string array".to_string()))?,
-        )
-        .map_err(|e| (-32602, format!("invalid 'runner_cmd': {e}")))?;
-        if runner_cmd.is_empty() {
-            return Err((-32602, "'runner_cmd' must not be empty".into()));
-        }
-        let verify_cmd: Option<Vec<String>> = match params.get("verify_cmd") {
-            Some(v) if !v.is_null() => Some(
-                serde_json::from_value(v.clone())
-                    .map_err(|e| (-32602, format!("invalid 'verify_cmd': {e}")))?,
-            ),
-            _ => None,
-        };
-        let max_runtime_seconds = params
-            .get("max_runtime_seconds")
-            .and_then(Value::as_u64)
-            .unwrap_or(900);
-        let max_output_bytes = params
-            .get("max_output_bytes")
-            .and_then(Value::as_u64)
-            .unwrap_or(65536);
+        let caller_require_approval = params
+            .get("require_approval")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
 
-        let (project_ctx, store, plugins, active_runs) = {
+        let (agent_cfg, project_ctx, store, plugins, active_runs) = {
             let projects = self.projects.read().await;
             let proj = projects
                 .get(&path)
                 .ok_or_else(|| (-32004, format!("project not mounted: {}", path.display())))?;
             (
+                proj.manifest.agent.clone(),
                 proj.project_ctx.clone(),
                 proj.store.clone(),
                 proj.plugins.clone(),
                 proj.active_runs.clone(),
             )
         };
+
+        if agent_cfg.runner_cmd.is_empty() {
+            return Err((
+                -32000,
+                "cannot start agent run: bridle.toml [agent].runner_cmd is not configured".into(),
+            ));
+        }
+        if agent_cfg.verify_cmd.is_empty() {
+            return Err((
+                -32000,
+                "cannot start agent run: bridle.toml [agent].verify_cmd is required for host verification"
+                    .into(),
+            ));
+        }
 
         // 1. Idempotency check: never launch a duplicate run for the same key.
         if let Some(ref key) = idempotency_key
@@ -745,7 +772,7 @@ impl Daemon {
             }));
         }
 
-        // 2. Fail-closed: verify active providers AND live health probes for sandbox + budget + runner.
+        // 2. Fail-closed: verify active providers AND live bwrap/budget health probes via service dispatch.
         let services = plugins.list_services().await;
         for req_svc in ["exec.sandbox", "policy.budget", "agent.runner"] {
             if !services.iter().any(|s| s.service == req_svc) {
@@ -756,31 +783,118 @@ impl Daemon {
             }
         }
         let sb_health = plugins
-            .call_command("sandbox.health", json!({}))
+            .call_service_command("exec.sandbox", "sandbox.health", json!({}))
             .await
             .map_err(|e| (-32000, format!("sandbox.health failed: {e}")))?;
         if sb_health.get("ok") != Some(&json!(true)) {
-            return Err((-32000, format!("sandbox unhealthy: {sb_health}")));
+            return Err((-32000, format!("sandbox unhealthy (fail-closed): {sb_health}")));
         }
         let bg_health = plugins
-            .call_command("budget.health", json!({}))
+            .call_service_command("policy.budget", "budget.health", json!({}))
             .await
             .map_err(|e| (-32000, format!("budget.health failed: {e}")))?;
         if bg_health.get("ok") != Some(&json!(true)) {
-            return Err((-32000, format!("budget policy unhealthy: {bg_health}")));
+            return Err((-32000, format!("budget policy unhealthy (fail-closed): {bg_health}")));
         }
 
-        // 3. Prepare disposable workspace via exec.sandbox.
         let run_id = format!(
             "run-{}",
             bridle_surface::generate_session_token()
                 .map(|t| t[..16].to_string())
                 .unwrap_or_else(|_| format!("{}", self.started_at.elapsed().as_nanos()))
         );
+        let project_path_str = path.display().to_string();
+
+        // 3. If policy (or caller) requires explicit approval before launch, hold in `blocked`.
+        if agent_cfg.require_approval || caller_require_approval {
+            store
+                .create_agent_run(
+                    &run_id,
+                    idempotency_key.as_deref(),
+                    &objective,
+                    "",
+                    "",
+                    "blocked",
+                )
+                .await
+                .map_err(|e| (-32000, e.to_string()))?;
+            let _ = store
+                .append_run_event(
+                    &run_id,
+                    "run.blocked",
+                    &json!({ "reason": "explicit approval required before launching confined run" }),
+                )
+                .await;
+            project_ctx.emit(Event::new(
+                "agent.run.blocked",
+                "bridled",
+                json!({
+                    "project_path": project_path_str,
+                    "run_id": run_id,
+                    "status": "blocked",
+                    "objective": objective,
+                }),
+            ));
+            return Ok(json!({
+                "run_id": run_id,
+                "status": "blocked",
+                "base_revision": "",
+                "deduplicated": false,
+            }));
+        }
+
+        // 4. Persist queued -> launch confined run worker.
+        store
+            .create_agent_run(
+                &run_id,
+                idempotency_key.as_deref(),
+                &objective,
+                "",
+                "",
+                "queued",
+            )
+            .await
+            .map_err(|e| (-32000, e.to_string()))?;
+
+        let base_revision = self
+            .launch_confined_run(
+                &path,
+                &run_id,
+                &objective,
+                agent_cfg,
+                project_ctx,
+                store,
+                plugins,
+                active_runs,
+            )
+            .await?;
+
+        Ok(json!({
+            "run_id": run_id,
+            "status": "running",
+            "base_revision": base_revision,
+            "deduplicated": false,
+        }))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn launch_confined_run(
+        &self,
+        path: &Path,
+        run_id: &str,
+        objective: &str,
+        agent_cfg: bridle_plugin::AgentConfig,
+        project_ctx: Context,
+        store: Arc<ProjectStore>,
+        plugins: Arc<PluginManager>,
+        active_runs: Arc<RwLock<HashMap<String, ActiveRunHandle>>>,
+    ) -> Result<String, (i64, String)> {
+        let project_path_str = path.display().to_string();
         let prep = plugins
-            .call_command(
+            .call_service_command(
+                "exec.sandbox",
                 "sandbox.prepare",
-                json!({ "repo_path": path.display().to_string(), "run_id": run_id }),
+                json!({ "repo_path": project_path_str, "run_id": run_id }),
             )
             .await
             .map_err(|e| (-32000, format!("sandbox.prepare failed: {e}")))?;
@@ -795,27 +909,26 @@ impl Daemon {
             .unwrap_or("")
             .to_string();
 
-        // 4. Persist durable run record + initial event BEFORE spawning worker.
         store
-            .create_agent_run(
-                &run_id,
-                idempotency_key.as_deref(),
-                &objective,
-                &base_revision,
-                &workspace,
+            .update_agent_run(
+                run_id,
                 "running",
+                "",
+                &[],
+                "",
+                &json!([]),
+                &json!("unknown"),
+                None,
             )
             .await
             .map_err(|e| (-32000, e.to_string()))?;
         let _ = store
             .append_run_event(
-                &run_id,
+                run_id,
                 "run.started",
                 &json!({ "objective": objective, "base_revision": base_revision }),
             )
             .await;
-
-        let project_path_str = path.display().to_string();
         project_ctx.emit(Event::new(
             "agent.run.started",
             "bridled",
@@ -823,32 +936,31 @@ impl Daemon {
                 "project_path": project_path_str,
                 "run_id": run_id,
                 "status": "running",
+                "base_revision": base_revision,
             }),
         ));
 
         let (cancel_tx, mut cancel_rx) = watch::channel(false);
-        active_runs
-            .write()
-            .await
-            .insert(run_id.clone(), cancel_tx);
-
-        // 5. Execute run asynchronously; daemon owns lifecycle even if client disconnects.
-        let run_id_bg = run_id.clone();
+        let run_id_bg = run_id.to_string();
+        let objective_bg = objective.to_string();
         let base_rev_bg = base_revision.clone();
-        tokio::spawn(async move {
+        let active_runs_bg = active_runs.clone();
+
+        let join = tokio::spawn(async move {
             let started = Instant::now();
 
-            // Pre-flight budget check.
+            // Pre-flight budget check via `policy.budget` service.
             let budget = plugins
-                .call_command(
+                .call_service_command(
+                    "policy.budget",
                     "budget.check",
                     json!({
                         "run_id": run_id_bg,
                         "steps": 1,
                         "elapsed_secs": 0,
                         "output_bytes": 0,
-                        "max_runtime_seconds": max_runtime_seconds,
-                        "max_output_bytes": max_output_bytes,
+                        "max_runtime_seconds": agent_cfg.max_runtime_seconds,
+                        "max_output_bytes": agent_cfg.max_output_bytes,
                     }),
                 )
                 .await;
@@ -875,9 +987,9 @@ impl Daemon {
                     .append_run_event(&run_id_bg, "run.budget_exhausted", &json!({ "reason": reason }))
                     .await;
                 let _ = plugins
-                    .call_command("sandbox.cleanup", json!({ "workspace": workspace }))
+                    .call_service_command("exec.sandbox", "sandbox.cleanup", json!({ "workspace": workspace }))
                     .await;
-                active_runs.write().await.remove(&run_id_bg);
+                active_runs_bg.write().await.remove(&run_id_bg);
                 project_ctx.emit(Event::new(
                     "agent.run.updated",
                     "bridled",
@@ -886,29 +998,49 @@ impl Daemon {
                 return;
             }
 
-            // Invoke runner.run while listening concurrently for cancellation.
-            let run_fut = plugins.call_command(
-                "runner.run",
+            let _ = store
+                .append_run_event(&run_id_bg, "run.step", &json!({ "step": "runner.executing" }))
+                .await;
+            project_ctx.emit(Event::new(
+                "agent.run.step",
+                "bridled",
+                json!({ "project_path": project_path_str, "run_id": run_id_bg, "step": "runner.executing" }),
+            ));
+
+            // Confine the ENTIRE runner inside `exec.sandbox` (bwrap: --unshare-net, --unshare-pid, --clearenv).
+            let run_fut = plugins.call_service_command(
+                "exec.sandbox",
+                "sandbox.exec",
                 json!({
-                    "run_id": run_id_bg,
                     "workspace": workspace,
-                    "objective": objective,
-                    "runner_cmd": runner_cmd,
-                    "timeout_secs": max_runtime_seconds,
-                    "max_output_bytes": max_output_bytes,
+                    "cmd": agent_cfg.runner_cmd,
+                    "run_id": run_id_bg,
+                    "objective": objective_bg,
+                    "timeout_secs": agent_cfg.max_runtime_seconds,
+                    "max_output_bytes": agent_cfg.max_output_bytes,
                 }),
             );
             tokio::pin!(run_fut);
 
-            let mut was_cancelled = false;
-            let runner_res = tokio::select! {
-                res = &mut run_fut => res,
-                _ = cancel_rx.changed() => {
-                    was_cancelled = true;
-                    let _ = plugins
-                        .call_command("runner.cancel", json!({ "run_id": run_id_bg }))
-                        .await;
-                    run_fut.await
+            let mut was_cancelled = *cancel_rx.borrow();
+            let runner_res = if was_cancelled {
+                let _ = plugins
+                    .call_service_command("exec.sandbox", "sandbox.cancel", json!({ "run_id": run_id_bg }))
+                    .await;
+                Err(bridle_plugin::PluginError::Protocol {
+                    plugin_id: "exec.sandbox".into(),
+                    message: "cancelled before start".into(),
+                })
+            } else {
+                tokio::select! {
+                    res = &mut run_fut => res,
+                    _ = cancel_rx.changed() => {
+                        was_cancelled = true;
+                        let _ = plugins
+                            .call_service_command("exec.sandbox", "sandbox.cancel", json!({ "run_id": run_id_bg }))
+                            .await;
+                        run_fut.await
+                    }
                 }
             };
 
@@ -935,15 +1067,18 @@ impl Daemon {
                             Some(e.to_string()),
                         ),
                         Ok(val) => {
-                            let summary = val
-                                .get("summary")
+                            let stdout = val
+                                .get("stdout")
                                 .and_then(Value::as_str)
                                 .unwrap_or("")
+                                .trim()
                                 .to_string();
-                            let usage = val
-                                .get("usage")
-                                .cloned()
-                                .unwrap_or_else(|| json!("unknown"));
+                            let stderr = val
+                                .get("stderr")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .trim()
+                                .to_string();
                             let exit_code = val
                                 .get("exit_code")
                                 .and_then(Value::as_i64)
@@ -957,96 +1092,155 @@ impl Daemon {
                                 .and_then(Value::as_bool)
                                 .unwrap_or(false);
 
-                            // Independent host diff inspection.
-                            let diff_res = plugins
-                                .call_command("sandbox.diff", json!({ "workspace": workspace }))
-                                .await
-                                .unwrap_or_else(|_| json!({}));
-                            let changed_files: Vec<String> = diff_res
-                                .get("changed_files")
-                                .and_then(Value::as_array)
-                                .map(|a| {
-                                    a.iter()
-                                        .filter_map(Value::as_str)
-                                        .map(ToOwned::to_owned)
-                                        .collect()
-                                })
-                                .unwrap_or_default();
-                            let diff_text = diff_res
-                                .get("diff")
-                                .and_then(Value::as_str)
-                                .unwrap_or("")
-                                .to_string();
+                            // Emit incremental runner output event.
+                            let _ = store
+                                .append_run_event(
+                                    &run_id_bg,
+                                    "run.output",
+                                    &json!({ "stdout": stdout, "stderr": stderr, "exit_code": exit_code }),
+                                )
+                                .await;
+                            project_ctx.emit(Event::new(
+                                "agent.run.output",
+                                "bridled",
+                                json!({
+                                    "project_path": project_path_str,
+                                    "run_id": run_id_bg,
+                                    "stdout": stdout,
+                                    "stderr": stderr,
+                                    "exit_code": exit_code,
+                                }),
+                            ));
 
-                            // Independent host verification check.
-                            let mut ver_records = Vec::new();
-                            let mut ver_passed = true;
-                            if let Some(ref vcmd) = verify_cmd {
-                                match plugins
-                                    .call_command(
-                                        "sandbox.exec",
-                                        json!({
-                                            "workspace": workspace,
-                                            "cmd": vcmd,
-                                            "timeout_secs": max_runtime_seconds.min(300),
-                                            "max_output_bytes": max_output_bytes,
-                                        }),
-                                    )
-                                    .await
-                                {
-                                    Ok(vres) => {
-                                        let v_exit = vres
-                                            .get("exit_code")
-                                            .and_then(Value::as_i64)
-                                            .unwrap_or(-1);
-                                        if v_exit != 0 {
-                                            ver_passed = false;
+                            // Independent host diff inspection (fail closed if diff errors!).
+                            match plugins
+                                .call_service_command(
+                                    "exec.sandbox",
+                                    "sandbox.diff",
+                                    json!({ "workspace": workspace }),
+                                )
+                                .await
+                            {
+                                Err(err) => (
+                                    "failed".to_string(),
+                                    stdout,
+                                    Vec::new(),
+                                    String::new(),
+                                    json!([]),
+                                    json!("unknown"),
+                                    Some(format!("sandbox.diff failed: {err}")),
+                                ),
+                                Ok(diff_res) => {
+                                    let changed_files: Vec<String> = diff_res
+                                        .get("changed_files")
+                                        .and_then(Value::as_array)
+                                        .map(|a| {
+                                            a.iter()
+                                                .filter_map(Value::as_str)
+                                                .map(ToOwned::to_owned)
+                                                .collect()
+                                        })
+                                        .unwrap_or_default();
+                                    let diff_text = diff_res
+                                        .get("diff")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("")
+                                        .to_string();
+
+                                    // Check protected_paths (e.g. test files) were not tampered with.
+                                    let tampered: Vec<String> = changed_files
+                                        .iter()
+                                        .filter(|f| agent_cfg.protected_paths.contains(f))
+                                        .cloned()
+                                        .collect();
+
+                                    // Mandatory independent host verification inside bwrap.
+                                    let _ = store
+                                        .append_run_event(
+                                            &run_id_bg,
+                                            "run.step",
+                                            &json!({ "step": "verification.running" }),
+                                        )
+                                        .await;
+                                    let mut ver_records = Vec::new();
+                                    let mut ver_passed = tampered.is_empty();
+                                    if ver_passed {
+                                        match plugins
+                                            .call_service_command(
+                                                "exec.sandbox",
+                                                "sandbox.exec",
+                                                json!({
+                                                    "workspace": workspace,
+                                                    "cmd": agent_cfg.verify_cmd,
+                                                    "timeout_secs": agent_cfg.max_runtime_seconds.min(300),
+                                                    "max_output_bytes": agent_cfg.max_output_bytes,
+                                                }),
+                                            )
+                                            .await
+                                        {
+                                            Ok(vres) => {
+                                                let v_exit = vres
+                                                    .get("exit_code")
+                                                    .and_then(Value::as_i64)
+                                                    .unwrap_or(-1);
+                                                if v_exit != 0 {
+                                                    ver_passed = false;
+                                                }
+                                                ver_records.push(json!({
+                                                    "cmd": agent_cfg.verify_cmd,
+                                                    "exit_code": v_exit,
+                                                    "stdout": vres.get("stdout").cloned().unwrap_or(Value::Null),
+                                                    "stderr": vres.get("stderr").cloned().unwrap_or(Value::Null),
+                                                    "timed_out": vres.get("timed_out").cloned().unwrap_or(json!(false)),
+                                                }));
+                                            }
+                                            Err(err) => {
+                                                ver_passed = false;
+                                                ver_records.push(json!({
+                                                    "cmd": agent_cfg.verify_cmd,
+                                                    "error": err.to_string(),
+                                                }));
+                                            }
                                         }
-                                        ver_records.push(json!({
-                                            "cmd": vcmd,
-                                            "exit_code": v_exit,
-                                            "stdout": vres.get("stdout").cloned().unwrap_or(Value::Null),
-                                            "stderr": vres.get("stderr").cloned().unwrap_or(Value::Null),
-                                            "timed_out": vres.get("timed_out").cloned().unwrap_or(json!(false)),
-                                        }));
                                     }
-                                    Err(err) => {
-                                        ver_passed = false;
-                                        ver_records.push(json!({
-                                            "cmd": vcmd,
-                                            "error": err.to_string(),
-                                        }));
-                                    }
+
+                                    let (status, err) = if cancelled_flag {
+                                        ("cancelled", Some("cancelled".to_string()))
+                                    } else if timed_out {
+                                        ("budget_exhausted", Some("runner timed out".to_string()))
+                                    } else if !tampered.is_empty() {
+                                        (
+                                            "failed",
+                                            Some(format!(
+                                                "runner modified protected path(s): {}",
+                                                tampered.join(", ")
+                                            )),
+                                        )
+                                    } else if !ver_passed {
+                                        (
+                                            "failed",
+                                            Some("independent verification check failed".to_string()),
+                                        )
+                                    } else if exit_code != 0 {
+                                        (
+                                            "failed",
+                                            Some(format!("runner exited with code {exit_code}")),
+                                        )
+                                    } else {
+                                        ("completed", None)
+                                    };
+
+                                    (
+                                        status.to_string(),
+                                        stdout,
+                                        changed_files,
+                                        diff_text,
+                                        Value::Array(ver_records),
+                                        json!("unknown"),
+                                        err,
+                                    )
                                 }
                             }
-
-                            let (status, err) = if cancelled_flag {
-                                ("cancelled", Some("cancelled".to_string()))
-                            } else if timed_out {
-                                ("budget_exhausted", Some("runner timed out".to_string()))
-                            } else if !ver_passed {
-                                (
-                                    "failed",
-                                    Some("independent verification check failed".to_string()),
-                                )
-                            } else if exit_code != 0 {
-                                (
-                                    "failed",
-                                    Some(format!("runner exited with code {exit_code}")),
-                                )
-                            } else {
-                                ("completed", None)
-                            };
-
-                            (
-                                status.to_string(),
-                                summary,
-                                changed_files,
-                                diff_text,
-                                Value::Array(ver_records),
-                                usage,
-                                err,
-                            )
                         }
                     }
                 };
@@ -1077,9 +1271,9 @@ impl Daemon {
                 )
                 .await;
             let _ = plugins
-                .call_command("sandbox.cleanup", json!({ "workspace": workspace }))
+                .call_service_command("exec.sandbox", "sandbox.cleanup", json!({ "workspace": workspace }))
                 .await;
-            active_runs.write().await.remove(&run_id_bg);
+            active_runs_bg.write().await.remove(&run_id_bg);
 
             project_ctx.emit(Event::new(
                 "agent.run.updated",
@@ -1092,12 +1286,115 @@ impl Daemon {
             ));
         });
 
+        active_runs
+            .write()
+            .await
+            .insert(run_id.to_string(), ActiveRunHandle { cancel_tx, join });
+
+        Ok(base_revision)
+    }
+
+    async fn handle_agent_approve(&self, params: Value) -> Result<Value, (i64, String)> {
+        let path = canonical_project_path(&params)?;
+        let run_id = require_str(&params, "run_id")?;
+        let (agent_cfg, project_ctx, store, plugins, active_runs) = {
+            let projects = self.projects.read().await;
+            let proj = projects
+                .get(&path)
+                .ok_or_else(|| (-32004, format!("project not mounted: {}", path.display())))?;
+            (
+                proj.manifest.agent.clone(),
+                proj.project_ctx.clone(),
+                proj.store.clone(),
+                proj.plugins.clone(),
+                proj.active_runs.clone(),
+            )
+        };
+        let run = store
+            .get_agent_run(run_id)
+            .await
+            .map_err(|e| (-32000, e.to_string()))?
+            .ok_or_else(|| (-32004, format!("run not found: {run_id}")))?;
+        if run.status != "blocked" {
+            return Err((
+                -32000,
+                format!("run '{run_id}' is '{}', not 'blocked'", run.status),
+            ));
+        }
+
+        let _ = store
+            .append_run_event(run_id, "run.approved", &json!({ "actor": "user" }))
+            .await;
+        let base_revision = self
+            .launch_confined_run(
+                &path,
+                run_id,
+                &run.objective,
+                agent_cfg,
+                project_ctx,
+                store,
+                plugins,
+                active_runs,
+            )
+            .await?;
         Ok(json!({
             "run_id": run_id,
             "status": "running",
             "base_revision": base_revision,
-            "deduplicated": false,
         }))
+    }
+
+    async fn handle_agent_deny(&self, params: Value) -> Result<Value, (i64, String)> {
+        let path = canonical_project_path(&params)?;
+        let run_id = require_str(&params, "run_id")?;
+        let reason = params
+            .get("reason")
+            .and_then(Value::as_str)
+            .unwrap_or("denied by user");
+        let (project_ctx, store) = {
+            let projects = self.projects.read().await;
+            let proj = projects
+                .get(&path)
+                .ok_or_else(|| (-32004, format!("project not mounted: {}", path.display())))?;
+            (proj.project_ctx.clone(), proj.store.clone())
+        };
+        let run = store
+            .get_agent_run(run_id)
+            .await
+            .map_err(|e| (-32000, e.to_string()))?
+            .ok_or_else(|| (-32004, format!("run not found: {run_id}")))?;
+        if run.status != "blocked" {
+            return Err((
+                -32000,
+                format!("run '{run_id}' is '{}', not 'blocked'", run.status),
+            ));
+        }
+        store
+            .update_agent_run(
+                run_id,
+                "cancelled",
+                "",
+                &[],
+                "",
+                &json!([]),
+                &json!("unknown"),
+                Some(reason),
+            )
+            .await
+            .map_err(|e| (-32000, e.to_string()))?;
+        let _ = store
+            .append_run_event(run_id, "run.denied", &json!({ "reason": reason }))
+            .await;
+        project_ctx.emit(Event::new(
+            "agent.run.updated",
+            "bridled",
+            json!({
+                "project_path": path.display().to_string(),
+                "run_id": run_id,
+                "status": "cancelled",
+            }),
+        ));
+        Ok(json!({ "run_id": run_id, "status": "cancelled", "reason": reason }))
     }
 
     async fn handle_agent_status(&self, params: Value) -> Result<Value, (i64, String)> {
@@ -1177,14 +1474,14 @@ impl Daemon {
                 .ok_or_else(|| (-32004, format!("project not mounted: {}", path.display())))?;
             (proj.active_runs.clone(), proj.plugins.clone())
         };
-        let signalled = if let Some(tx) = active_runs.read().await.get(run_id) {
-            let _ = tx.send(true);
+        let signalled = if let Some(h) = active_runs.read().await.get(run_id) {
+            let _ = h.cancel_tx.send(true);
             true
         } else {
             false
         };
         let _ = plugins
-            .call_command("runner.cancel", json!({ "run_id": run_id }))
+            .call_service_command("exec.sandbox", "sandbox.cancel", json!({ "run_id": run_id }))
             .await;
         Ok(json!({ "run_id": run_id, "cancelling": signalled }))
     }
@@ -1275,6 +1572,15 @@ impl Daemon {
     async fn handle_command_run(&self, params: Value) -> Result<Value, (i64, String)> {
         let path = canonical_project_path(&params)?;
         let command = require_str(&params, "command")?;
+        // Keep internal host/runner service commands off public `command.run`.
+        for internal_prefix in ["sandbox.", "budget.", "runner."] {
+            if command.starts_with(internal_prefix) {
+                return Err((
+                    -32000,
+                    format!("internal service command '{command}' cannot be invoked via command.run"),
+                ));
+            }
+        }
         let args = params.get("args").cloned().unwrap_or_else(|| json!({}));
 
         let projects = self.projects.read().await;

@@ -613,6 +613,57 @@ impl PluginManager {
         instance.call_command(command, args).await
     }
 
+    /// Execute a command directly on the active plugin providing `service_name`
+    /// (prevents command-name hijacking across plugins for kernel-internal service calls).
+    pub async fn call_service_command(
+        &self,
+        service_name: &str,
+        command: &str,
+        args: Value,
+    ) -> Result<Value> {
+        let provider_id = {
+            let services = self.provided_services.read().await;
+            services
+                .get(service_name)
+                .map(|rec| rec.plugin_id.clone())
+                .ok_or_else(|| {
+                    PluginError::Core(bridle_core::KernelError::MissingService(
+                        service_name.to_string(),
+                    ))
+                })?
+        };
+
+        let (spec, instance): (CommandSpec, Arc<Box<dyn PluginInstance>>) = {
+            let active = self.active.read().await;
+            let p = active
+                .get(&provider_id)
+                .ok_or_else(|| PluginError::NotFound(format!("active plugin '{provider_id}'")))?;
+            let spec = p
+                .manifest
+                .commands
+                .iter()
+                .find(|c| c.name == command)
+                .cloned()
+                .ok_or_else(|| {
+                    PluginError::NotFound(format!(
+                        "command '{command}' on service '{service_name}' (plugin '{provider_id}')"
+                    ))
+                })?;
+            (spec, p.instance.clone())
+        };
+
+        if let Some(schema) = &spec.input_schema
+            && let Err(errors) = validate_json_schema(schema, &args)
+        {
+            return Err(PluginError::InvalidArguments {
+                command: command.to_string(),
+                errors,
+            });
+        }
+
+        instance.call_command(command, args).await
+    }
+
     /// List currently active plugin IDs and versions.
     pub async fn list_active(&self) -> Vec<(String, String)> {
         self.active

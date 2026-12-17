@@ -148,18 +148,29 @@ enum Commands {
 
 #[derive(Debug, Subcommand)]
 enum AgentCommands {
-    /// Start a headless agent run inside an isolated workspace.
+    /// Start a headless agent run inside a bwrap-confined workspace (uses `[agent]` in bridle.toml).
     Start {
         objective: String,
-        /// Runner command + args (e.g. `--runner claude --runner -p`).
-        #[arg(long = "runner", required = true)]
-        runner_cmd: Vec<String>,
-        /// Optional independent host verification command + args.
-        #[arg(long = "verify")]
-        verify_cmd: Vec<String>,
         /// Optional idempotency key to prevent duplicate runs.
         #[arg(long)]
         idempotency_key: Option<String>,
+        /// Hold the run in `blocked` state until explicitly approved.
+        #[arg(long, default_value_t = false)]
+        require_approval: bool,
+        #[arg(long, default_value = ".")]
+        path: PathBuf,
+    },
+    /// Approve and launch a `blocked` agent run.
+    Approve {
+        run_id: String,
+        #[arg(long, default_value = ".")]
+        path: PathBuf,
+    },
+    /// Deny and cancel a `blocked` agent run.
+    Deny {
+        run_id: String,
+        #[arg(long, default_value = "denied by user")]
+        reason: String,
         #[arg(long, default_value = ".")]
         path: PathBuf,
     },
@@ -534,24 +545,44 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Commands::Agent { action } => match action {
             AgentCommands::Start {
                 objective,
-                runner_cmd,
-                verify_cmd,
                 idempotency_key,
+                require_approval,
                 path,
             } => {
                 ensure_daemon_running(&socket, cli.no_autostart).await?;
                 let mut params = json!({
                     "path": resolve_path(&path),
                     "objective": objective,
-                    "runner_cmd": runner_cmd,
+                    "require_approval": require_approval,
                 });
-                if !verify_cmd.is_empty() {
-                    params["verify_cmd"] = json!(verify_cmd);
-                }
                 if let Some(key) = idempotency_key {
                     params["idempotency_key"] = json!(key);
                 }
                 let res = call_daemon(&socket, "agent.start", params).await?;
+                print_json(&res);
+            }
+            AgentCommands::Approve { run_id, path } => {
+                ensure_daemon_running(&socket, cli.no_autostart).await?;
+                let res = call_daemon(
+                    &socket,
+                    "agent.approve",
+                    json!({ "path": resolve_path(&path), "run_id": run_id }),
+                )
+                .await?;
+                print_json(&res);
+            }
+            AgentCommands::Deny {
+                run_id,
+                reason,
+                path,
+            } => {
+                ensure_daemon_running(&socket, cli.no_autostart).await?;
+                let res = call_daemon(
+                    &socket,
+                    "agent.deny",
+                    json!({ "path": resolve_path(&path), "run_id": run_id, "reason": reason }),
+                )
+                .await?;
                 print_json(&res);
             }
             AgentCommands::Status { run_id, path } => {

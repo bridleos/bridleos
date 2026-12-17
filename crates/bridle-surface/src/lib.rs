@@ -54,6 +54,9 @@ pub const ALLOWED_WEB_RPC_METHODS: &[&str] = &[
     "agent.result",
     "agent.events",
     "agent.cancel",
+    "agent.approve",
+    "agent.deny",
+    "agent.resume",
 ];
 
 const FALLBACK_HTML: &str = r#"<!doctype html>

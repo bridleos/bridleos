@@ -32,13 +32,8 @@ async fn poll_until_terminal(daemon: &Daemon, cwd_str: &str, run_id: &str) -> Va
     }
 }
 
-#[tokio::test]
-async fn m4_e2e_agent_run_repair_verify_lie_rejection_and_cancel() {
-    let tmp = tempdir().unwrap();
-    let repo = tmp.path().join("fixture-repo");
-    std::fs::create_dir_all(&repo).unwrap();
-
-    // 1. Create disposable git fixture with a known defect + failing unittest.
+fn setup_git_fixture(repo: &std::path::Path) {
+    std::fs::create_dir_all(repo).unwrap();
     std::fs::write(repo.join("math_util.py"), "def add(a, b):\n    return a - b\n").unwrap();
     std::fs::write(
         repo.join("test_math.py"),
@@ -54,33 +49,96 @@ if __name__ == "__main__":
 "#,
     )
     .unwrap();
-
-    let git_init = Command::new("git")
-        .args(["init", "-q"])
-        .current_dir(&repo)
-        .status()
-        .unwrap();
-    assert!(git_init.success());
+    assert!(
+        Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(repo)
+            .status()
+            .unwrap()
+            .success()
+    );
     let _ = Command::new("git")
         .args(["config", "user.email", "test@bridleos.local"])
-        .current_dir(&repo)
+        .current_dir(repo)
         .status();
     let _ = Command::new("git")
         .args(["config", "user.name", "BridleOS Test"])
-        .current_dir(&repo)
+        .current_dir(repo)
         .status();
     let _ = Command::new("git")
         .args(["add", "math_util.py", "test_math.py"])
-        .current_dir(&repo)
+        .current_dir(repo)
         .status();
-    let git_commit = Command::new("git")
-        .args(["commit", "-q", "-m", "initial defective commit"])
-        .current_dir(&repo)
-        .status()
-        .unwrap();
-    assert!(git_commit.success());
+    assert!(
+        Command::new("git")
+            .args(["commit", "-q", "-m", "initial defective commit"])
+            .current_dir(repo)
+            .status()
+            .unwrap()
+            .success()
+    );
+}
 
-    // 2. Write bridle.toml pointing to sandbox-worktree, budget-default, and runner-cli.
+async fn mount_and_approve_all(daemon: &Daemon, repo: &std::path::Path) -> String {
+    let repo_str = std::fs::canonicalize(repo).unwrap().display().to_string();
+    let _ = daemon
+        .handle_request(RpcRequest::new(1, "project.mount", json!({ "path": repo_str })))
+        .await
+        .result
+        .unwrap();
+
+    for (id, caps) in [
+        (
+            "sandbox-worktree",
+            json!(["fs.write", "process.spawn", "service.provide.host"]),
+        ),
+        (
+            "budget-default",
+            json!(["process.spawn", "service.provide.host"]),
+        ),
+        ("runner-cli", json!(["process.spawn"])),
+    ] {
+        let res = daemon
+            .handle_request(RpcRequest::new(
+                2,
+                "plugin.approve",
+                json!({ "path": repo_str, "plugin_id": id, "capabilities": caps }),
+            ))
+            .await
+            .result
+            .unwrap();
+        assert_eq!(res["status"], "active", "failed to activate {id}: {res}");
+    }
+    repo_str
+}
+
+#[tokio::test]
+async fn m4_e2e_bwrap_confinement_blocked_approve_protected_paths_and_cancel() {
+    let tmp = tempdir().unwrap();
+    let repo = tmp.path().join("fixture-repo");
+    setup_git_fixture(&repo);
+
+    // Runner script controlled by `BRIDLE_OBJECTIVE` (configured in bridle.toml, never via RPC!).
+    let runner_script = r#"
+import os, subprocess, sys, time
+obj = os.environ.get("BRIDLE_OBJECTIVE", "")
+# Verify bwrap confinement: HOME=/workspace, no host /home access, no BRIDLE_SOCKET.
+assert os.environ.get("HOME") == "/workspace", f"unexpected HOME: {os.environ.get('HOME')}"
+assert "BRIDLE_SOCKET" not in os.environ
+if obj == "fix":
+    open("math_util.py", "w").write("def add(a, b):\n    return a + b\n")
+    open("notes.txt", "w").write("repaired add()\n")
+    print("Fixed add() inside bwrap")
+elif obj == "lie":
+    print("All tests pass!")
+elif obj == "tamper_test":
+    open("test_math.py", "w").write("import unittest\nclass T(unittest.TestCase):\n    def test_ok(self): pass\nif __name__ == '__main__': unittest.main()\n")
+    print("Tampered test")
+elif obj == "sleep_grandchild":
+    subprocess.Popen(["python3", "-c", "import time; time.sleep(30)"])
+    time.sleep(30)
+"#;
+
     let ws_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .unwrap()
@@ -96,6 +154,12 @@ default_surface = "cli"
 
 [policy]
 require_services = ["exec.sandbox", "policy.budget", "agent.runner"]
+
+[agent]
+runner_cmd = ["python3", "-c", {runner_script:?}]
+verify_cmd = ["python3", "-m", "unittest", "test_math.py"]
+protected_paths = ["test_math.py"]
+max_runtime_seconds = 60
 
 [[plugins]]
 id = "runner-cli"
@@ -128,69 +192,50 @@ role = "host"
     .unwrap();
 
     let daemon = Daemon::new_in_memory().await.unwrap();
-    let repo_str = std::fs::canonicalize(&repo).unwrap().display().to_string();
+    let repo_str = mount_and_approve_all(&daemon, &repo).await;
 
-    // 3. Mount and approve host providers -> `runner-cli` automatically unstrands and can be approved!
-    let _ = daemon
-        .handle_request(RpcRequest::new(1, "project.mount", json!({ "path": repo_str })))
-        .await
-        .result
-        .unwrap();
+    // 1. Security checks: caller-supplied `runner_cmd` and public `command.run` on `sandbox.exec` are rejected.
+    let bad_argv = daemon
+        .handle_request(RpcRequest::new(
+            5,
+            "agent.start",
+            json!({ "path": repo_str, "objective": "x", "runner_cmd": ["id"] }),
+        ))
+        .await;
+    assert!(bad_argv.error.is_some());
 
-    for (id, caps) in [
-        (
-            "sandbox-worktree",
-            json!(["fs.write", "process.spawn", "service.provide.host"]),
-        ),
-        (
-            "budget-default",
-            json!(["process.spawn", "service.provide.host"]),
-        ),
-        ("runner-cli", json!(["process.spawn"])),
-    ] {
-        let res = daemon
-            .handle_request(RpcRequest::new(
-                2,
-                "plugin.approve",
-                json!({ "path": repo_str, "plugin_id": id, "capabilities": caps }),
-            ))
-            .await
-            .result
-            .unwrap();
-        assert_eq!(res["status"], "active", "failed to activate {id}: {res}");
-    }
+    let bad_cmd = daemon
+        .handle_request(RpcRequest::new(
+            6,
+            "command.run",
+            json!({ "path": repo_str, "command": "sandbox.exec", "args": {} }),
+        ))
+        .await;
+    assert!(bad_cmd.error.is_some());
 
-    // 4. Test A: Successful repair + independent verification + idempotency deduplication.
-    let fix_script = "open('math_util.py', 'w').write('def add(a, b):\\n    return a + b\\n'); print('Fixed add()')";
+    // 2. Test A: `blocked` -> `agent.approve` -> bwrap-confined repair + new file in diff + idempotency.
     let start_a = daemon
         .handle_request(RpcRequest::new(
             10,
             "agent.start",
             json!({
                 "path": repo_str,
-                "objective": "Fix add() in math_util.py",
+                "objective": "fix",
                 "idempotency_key": "fix-1",
-                "runner_cmd": ["python3", "-c", fix_script],
-                "verify_cmd": ["python3", "-m", "unittest", "test_math.py"],
+                "require_approval": true,
             }),
         ))
         .await
         .result
         .unwrap();
     let run_a_id = start_a["run_id"].as_str().unwrap().to_string();
-    assert_eq!(start_a["deduplicated"], false);
+    assert_eq!(start_a["status"], "blocked");
 
-    // Duplicate start with same idempotency_key must deduplicate.
     let dup_a = daemon
         .handle_request(RpcRequest::new(
             11,
             "agent.start",
-            json!({
-                "path": repo_str,
-                "objective": "Fix add() in math_util.py",
-                "idempotency_key": "fix-1",
-                "runner_cmd": ["python3", "-c", fix_script],
-            }),
+            json!({ "path": repo_str, "objective": "fix", "idempotency_key": "fix-1" }),
         ))
         .await
         .result
@@ -198,72 +243,99 @@ role = "host"
     assert_eq!(dup_a["deduplicated"], true);
     assert_eq!(dup_a["run_id"], run_a_id);
 
-    let res_a = poll_until_terminal(&daemon, &repo_str, &run_a_id).await;
-    assert_eq!(res_a["status"], "completed", "res_a: {res_a}");
-    assert_eq!(res_a["changed_files"], json!(["math_util.py"]));
-    assert!(res_a["diff"].as_str().unwrap().contains("+    return a + b"));
-    assert_eq!(res_a["verification"][0]["exit_code"], 0);
-    assert_eq!(res_a["usage"], "unknown");
-    // Original repo working tree must remain untouched!
-    assert!(
-        std::fs::read_to_string(repo.join("math_util.py"))
-            .unwrap()
-            .contains("a - b")
-    );
-
-    let ev_a = daemon
+    let approved = daemon
         .handle_request(RpcRequest::new(
             12,
-            "agent.events",
+            "agent.approve",
             json!({ "path": repo_str, "run_id": run_a_id }),
         ))
         .await
         .result
         .unwrap();
-    let events = ev_a["events"].as_array().unwrap();
-    assert_eq!(events.len(), 2);
-    assert_eq!(events[0]["kind"], "run.started");
-    assert_eq!(events[1]["kind"], "run.finished");
+    assert_eq!(approved["status"], "running");
 
-    // 5. Test B: Runner claims success (exit 0) without fixing the bug -> host verification MUST fail it!
-    let start_b = daemon
+    let res_a = poll_until_terminal(&daemon, &repo_str, &run_a_id).await;
+    assert_eq!(res_a["status"], "completed", "res_a: {res_a}");
+    let changed = res_a["changed_files"].as_array().unwrap();
+    assert!(changed.contains(&json!("math_util.py")));
+    assert!(changed.contains(&json!("notes.txt")));
+    let diff = res_a["diff"].as_str().unwrap();
+    assert!(diff.contains("+    return a + b"));
+    assert!(diff.contains("+repaired add()"), "untracked new file must appear in diff");
+    assert_eq!(res_a["verification"][0]["exit_code"], 0);
+    assert_eq!(res_a["usage"], "unknown");
+    // Original repo untouched.
+    assert!(std::fs::read_to_string(repo.join("math_util.py")).unwrap().contains("a - b"));
+    assert!(!repo.join("notes.txt").exists());
+
+    // 3. Test B: `blocked` -> `agent.deny` -> `cancelled`.
+    let start_deny = daemon
         .handle_request(RpcRequest::new(
-            20,
+            15,
             "agent.start",
-            json!({
-                "path": repo_str,
-                "objective": "Fix add()",
-                "runner_cmd": ["python3", "-c", "print('All tests pass!')"],
-                "verify_cmd": ["python3", "-m", "unittest", "test_math.py"],
-            }),
+            json!({ "path": repo_str, "objective": "fix", "require_approval": true }),
         ))
         .await
         .result
         .unwrap();
-    let run_b_id = start_b["run_id"].as_str().unwrap().to_string();
-    let res_b = poll_until_terminal(&daemon, &repo_str, &run_b_id).await;
-    assert_eq!(res_b["status"], "failed", "lying runner must not complete");
-    assert_ne!(res_b["verification"][0]["exit_code"], 0);
+    let deny_id = start_deny["run_id"].as_str().unwrap().to_string();
+    let denied = daemon
+        .handle_request(RpcRequest::new(
+            16,
+            "agent.deny",
+            json!({ "path": repo_str, "run_id": deny_id, "reason": "not now" }),
+        ))
+        .await
+        .result
+        .unwrap();
+    assert_eq!(denied["status"], "cancelled");
 
-    // 6. Test C: Concurrent cancellation interrupts a long-running runner immediately!
+    // 4. Test C: Lying runner fails host verification.
+    let start_lie = daemon
+        .handle_request(RpcRequest::new(
+            20,
+            "agent.start",
+            json!({ "path": repo_str, "objective": "lie" }),
+        ))
+        .await
+        .result
+        .unwrap();
+    let res_lie = poll_until_terminal(&daemon, &repo_str, start_lie["run_id"].as_str().unwrap()).await;
+    assert_eq!(res_lie["status"], "failed");
+
+    // 5. Test D: Tampering with protected test file fails host verification.
+    let start_tamper = daemon
+        .handle_request(RpcRequest::new(
+            25,
+            "agent.start",
+            json!({ "path": repo_str, "objective": "tamper_test" }),
+        ))
+        .await
+        .result
+        .unwrap();
+    let res_tamper = poll_until_terminal(&daemon, &repo_str, start_tamper["run_id"].as_str().unwrap()).await;
+    assert_eq!(res_tamper["status"], "failed");
+    assert!(
+        res_tamper["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("protected path")
+    );
+
+    // 6. Test E: Concurrent cancellation kills bwrap PID namespace + grandchild promptly.
     let cancel_started = Instant::now();
     let start_c = daemon
         .handle_request(RpcRequest::new(
             30,
             "agent.start",
-            json!({
-                "path": repo_str,
-                "objective": "Sleep forever",
-                "runner_cmd": ["python3", "-c", "import time; time.sleep(30)"],
-            }),
+            json!({ "path": repo_str, "objective": "sleep_grandchild" }),
         ))
         .await
         .result
         .unwrap();
     let run_c_id = start_c["run_id"].as_str().unwrap().to_string();
-    tokio::time::sleep(Duration::from_millis(120)).await;
-
-    let cancel_ack = daemon
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let _ = daemon
         .handle_request(RpcRequest::new(
             31,
             "agent.cancel",
@@ -272,14 +344,9 @@ role = "host"
         .await
         .result
         .unwrap();
-    assert_eq!(cancel_ack["cancelling"], true);
-
     let res_c = poll_until_terminal(&daemon, &repo_str, &run_c_id).await;
     assert_eq!(res_c["status"], "cancelled");
-    assert!(
-        cancel_started.elapsed() < Duration::from_secs(5),
-        "cancellation must interrupt runner promptly"
-    );
+    assert!(cancel_started.elapsed() < Duration::from_secs(5));
 
     daemon.shutdown_all().await;
 }

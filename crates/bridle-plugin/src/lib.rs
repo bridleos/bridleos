@@ -22,10 +22,11 @@ pub use manager::{
     ReloadOutcome, ServiceCatalogEntry,
 };
 pub use manifest::{
-    AppMeta, CapabilitiesConfig, CommandSpec, IntelligenceConfig, PluginManifest, PluginMeta,
-    PolicyConfig, ProjectManifest, ProjectMeta, ProjectPluginRef, RuntimeConfig, RuntimeKind,
-    SurfaceConfig, ViewSpec, WebSurfaceConfig, bundle_plugin_dir, resolve_safe_assets_dir,
-    restore_plugin_files, validate_plugin_id, validate_relative_bundle_path,
+    AgentConfig, AppMeta, CapabilitiesConfig, CommandSpec, IntelligenceConfig, PluginManifest,
+    PluginMeta, PolicyConfig, ProjectManifest, ProjectMeta, ProjectPluginRef, RuntimeConfig,
+    RuntimeKind, SurfaceConfig, ViewSpec, WebSurfaceConfig, bundle_plugin_dir,
+    resolve_safe_assets_dir, restore_plugin_files, validate_plugin_id,
+    validate_relative_bundle_path,
 };
 pub use mcp::{McpStdioInstance, McpStdioRuntime};
 pub use runtime::{

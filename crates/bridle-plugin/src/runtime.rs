@@ -175,7 +175,7 @@ impl Default for StdioRpcRuntime {
     fn default() -> Self {
         Self {
             request_timeout: Duration::from_secs(3),
-            command_timeout: Duration::from_secs(600),
+            command_timeout: Duration::from_secs(1200),
         }
     }
 }

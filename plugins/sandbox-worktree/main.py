@@ -8,19 +8,50 @@ import tempfile
 import threading
 
 PREPARED = set()
+ACTIVE_EXECS = {}
+CANCELLED_RUNS = set()
 LOCK = threading.Lock()
 STDOUT_LOCK = threading.Lock()
 
 
-def minimal_env(workspace):
-    tmp_dir = os.path.join(workspace, ".bridle-tmp")
-    os.makedirs(tmp_dir, exist_ok=True)
-    return {
-        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
-        "HOME": workspace,
-        "TMPDIR": tmp_dir,
-        "LANG": "C.UTF-8",
-    }
+def bwrap_cmd_for(workspace, cmd, objective=None):
+    args = [
+        "bwrap",
+        "--die-with-parent",
+        "--unshare-net",
+        "--unshare-pid",
+        "--proc", "/proc",
+        "--dev", "/dev",
+        "--tmpfs", "/tmp",
+    ]
+    for ro_path in (
+        "/usr",
+        "/bin",
+        "/sbin",
+        "/lib",
+        "/lib64",
+        "/etc/alternatives",
+        "/etc/ld.so.cache",
+        "/etc/ld.so.conf",
+        "/etc/ld.so.conf.d",
+    ):
+        if os.path.exists(ro_path):
+            args.extend(["--ro-bind", ro_path, ro_path])
+
+    args.extend([
+        "--bind", workspace, "/workspace",
+        "--chdir", "/workspace",
+        "--clearenv",
+        "--setenv", "PATH", "/usr/bin:/bin",
+        "--setenv", "HOME", "/workspace",
+        "--setenv", "TMPDIR", "/tmp",
+        "--setenv", "LANG", "C.UTF-8",
+    ])
+    if objective is not None:
+        args.extend(["--setenv", "BRIDLE_OBJECTIVE", objective])
+    args.append("--")
+    args.extend(cmd)
+    return args
 
 
 def require_prepared(workspace):
@@ -34,11 +65,28 @@ def require_prepared(workspace):
 def cmd_health():
     git = shutil.which("git")
     bwrap = shutil.which("bwrap")
-    return {
-        "ok": git is not None,
-        "git": git is not None,
-        "bwrap": bwrap is not None,
-    }
+    if not git or not bwrap:
+        return {"ok": False, "git": bool(git), "bwrap": bool(bwrap)}
+
+    # Fail-closed probe: verify bwrap can actually create a confined namespace here.
+    probe_dir = tempfile.mkdtemp(prefix="bridle-probe-")
+    try:
+        r = subprocess.run(
+            bwrap_cmd_for(probe_dir, ["/bin/true"]),
+            capture_output=True,
+            timeout=5,
+        )
+        ok = r.returncode == 0
+        return {
+            "ok": ok,
+            "git": True,
+            "bwrap": True,
+            "probe_stderr": r.stderr.decode("utf-8", errors="replace").strip() if not ok else "",
+        }
+    except Exception as exc:
+        return {"ok": False, "git": True, "bwrap": True, "error": str(exc)}
+    finally:
+        shutil.rmtree(probe_dir, ignore_errors=True)
 
 
 def cmd_prepare(args):
@@ -46,29 +94,56 @@ def cmd_prepare(args):
     if not os.path.isdir(repo_path):
         raise ValueError(f"repo_path not found: {repo_path}")
 
-    base_rev = ""
-    try:
-        r = subprocess.run(
-            ["git", "-C", repo_path, "rev-parse", "HEAD"],
-            capture_output=True,
-            text=True,
-            timeout=5,
-        )
-        if r.returncode == 0:
-            base_rev = r.stdout.strip()
-    except Exception:
-        pass
+    rev = subprocess.run(
+        ["git", "-C", repo_path, "rev-parse", "HEAD"],
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
+    if rev.returncode != 0:
+        raise ValueError(f"repo_path must be a git repository with a valid HEAD: {rev.stderr.strip()}")
+    base_rev = rev.stdout.strip()
 
     root = tempfile.mkdtemp(prefix="bridle-sandbox-")
     ws = os.path.join(root, "ws")
-    shutil.copytree(
-        repo_path,
-        ws,
-        symlinks=False,
-        ignore=shutil.ignore_patterns(
-            ".bridle", "bridle_plugins", "bridle.toml", "bridle.lock", "target", "__pycache__"
-        ),
+    os.makedirs(ws, exist_ok=True)
+
+    # Extract clean HEAD via `git archive` (no dirty edits, no .bridle, no host symlinks).
+    arch = subprocess.Popen(
+        ["git", "-C", repo_path, "archive", "--format=tar", "HEAD"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
     )
+    untar = subprocess.Popen(
+        ["tar", "-xf", "-", "-C", ws],
+        stdin=arch.stdout,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    arch.stdout.close()
+    _, untar_err = untar.communicate(timeout=30)
+    _, arch_err = arch.communicate(timeout=30)
+    if arch.returncode != 0 or untar.returncode != 0:
+        shutil.rmtree(root, ignore_errors=True)
+        raise ValueError(
+            f"failed to archive HEAD: {arch_err.decode('utf-8', 'replace')} {untar_err.decode('utf-8', 'replace')}"
+        )
+
+    # Remove any repo-level bridle config from the disposable workspace.
+    for drop in ("bridle.toml", "bridle.lock", ".bridle", "bridle_plugins"):
+        p = os.path.join(ws, drop)
+        if os.path.isdir(p):
+            shutil.rmtree(p, ignore_errors=True)
+        elif os.path.exists(p):
+            os.remove(p)
+
+    # Initialize clean baseline git repo inside ws so `sandbox.diff` captures edits + new files.
+    subprocess.run(["git", "-C", ws, "init", "-q"], check=True, timeout=10)
+    subprocess.run(["git", "-C", ws, "config", "user.email", "sandbox@bridleos.local"], check=True, timeout=5)
+    subprocess.run(["git", "-C", ws, "config", "user.name", "BridleOS Sandbox"], check=True, timeout=5)
+    subprocess.run(["git", "-C", ws, "add", "-A"], check=True, timeout=10)
+    subprocess.run(["git", "-C", ws, "commit", "-q", "--allow-empty", "-m", "base"], check=True, timeout=10)
+
     real_ws = os.path.realpath(ws)
     with LOCK:
         PREPARED.add(real_ws)
@@ -82,17 +157,48 @@ def cmd_prepare(args):
 def cmd_exec(args):
     ws = require_prepared(args["workspace"])
     cmd = args["cmd"]
+    run_id = args.get("run_id")
+    objective = args.get("objective")
     timeout_secs = int(args.get("timeout_secs", 60))
     max_bytes = int(args.get("max_output_bytes", 65536))
 
+    with LOCK:
+        if run_id and run_id in CANCELLED_RUNS:
+            return {
+                "exit_code": -9,
+                "stdout": "",
+                "stderr": "cancelled before spawn",
+                "timed_out": False,
+                "cancelled": True,
+                "truncated": False,
+            }
+
+    bwrap_argv = bwrap_cmd_for(ws, cmd, objective=objective)
     proc = subprocess.Popen(
-        cmd,
-        cwd=ws,
-        env=minimal_env(ws),
+        bwrap_argv,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         start_new_session=True,
     )
+
+    with LOCK:
+        if run_id:
+            if run_id in CANCELLED_RUNS:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                out_b, err_b = proc.communicate()
+                return {
+                    "exit_code": proc.returncode,
+                    "stdout": out_b[:max_bytes].decode("utf-8", errors="replace"),
+                    "stderr": err_b[:max_bytes].decode("utf-8", errors="replace"),
+                    "timed_out": False,
+                    "cancelled": True,
+                    "truncated": False,
+                }
+            ACTIVE_EXECS[run_id] = proc
+
     timed_out = False
     try:
         out_b, err_b = proc.communicate(timeout=timeout_secs)
@@ -103,6 +209,13 @@ def cmd_exec(args):
         except ProcessLookupError:
             pass
         out_b, err_b = proc.communicate()
+    finally:
+        with LOCK:
+            if run_id:
+                ACTIVE_EXECS.pop(run_id, None)
+                cancelled = run_id in CANCELLED_RUNS
+            else:
+                cancelled = False
 
     truncated = len(out_b) > max_bytes or len(err_b) > max_bytes
     return {
@@ -110,36 +223,55 @@ def cmd_exec(args):
         "stdout": out_b[:max_bytes].decode("utf-8", errors="replace"),
         "stderr": err_b[:max_bytes].decode("utf-8", errors="replace"),
         "timed_out": timed_out,
+        "cancelled": cancelled,
         "truncated": truncated,
     }
 
 
+def cmd_cancel(args):
+    run_id = args["run_id"]
+    with LOCK:
+        CANCELLED_RUNS.add(run_id)
+        proc = ACTIVE_EXECS.get(run_id)
+    if proc is not None:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        return {"cancelled": True}
+    return {"cancelled": True}
+
+
 def cmd_diff(args):
     ws = require_prepared(args["workspace"])
-    if os.path.isdir(os.path.join(ws, ".git")):
-        st = subprocess.run(
-            ["git", "-C", ws, "status", "--porcelain"],
-            capture_output=True,
-            text=True,
-            timeout=10,
-        )
-        changed = []
-        for line in st.stdout.splitlines():
-            if len(line) > 3:
-                path = line[3:].strip()
-                if path != ".bridle-tmp/":
-                    changed.append(path)
-        diff = subprocess.run(
-            ["git", "-C", ws, "diff"],
-            capture_output=True,
-            text=True,
-            timeout=10,
-        )
-        return {
-            "changed_files": changed,
-            "diff": diff.stdout[:65536],
-        }
-    return {"changed_files": [], "diff": ""}
+    # Mark untracked new files with intent-to-add so `git diff` includes them!
+    subprocess.run(["git", "-C", ws, "add", "-N", "."], capture_output=True, timeout=10)
+    st = subprocess.run(
+        ["git", "-C", ws, "status", "--porcelain"],
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=True,
+    )
+    changed = []
+    for line in st.stdout.splitlines():
+        if len(line) > 3:
+            changed.append(line[3:].strip())
+
+    diff = subprocess.run(
+        ["git", "-C", ws, "diff", "HEAD"],
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=True,
+    )
+    max_diff = 65536
+    truncated = len(diff.stdout) > max_diff
+    return {
+        "changed_files": changed,
+        "diff": diff.stdout[:max_diff],
+        "truncated": truncated,
+    }
 
 
 def cmd_cleanup(args):
@@ -168,6 +300,8 @@ def handle(req):
             return cmd_prepare(args)
         if cmd == "sandbox.exec":
             return cmd_exec(args)
+        if cmd == "sandbox.cancel":
+            return cmd_cancel(args)
         if cmd == "sandbox.diff":
             return cmd_diff(args)
         if cmd == "sandbox.cleanup":

@@ -75,6 +75,8 @@ pub struct ProjectManifest {
     #[serde(default)]
     pub policy: PolicyConfig,
     #[serde(default)]
+    pub agent: AgentConfig,
+    #[serde(default)]
     pub surface: SurfaceConfig,
     #[serde(default)]
     pub intelligence: IntelligenceConfig,
@@ -152,6 +154,46 @@ pub struct PolicyConfig {
     pub preset: Option<String>,
     #[serde(default)]
     pub require_services: Vec<String>,
+}
+
+/// Host-configured coding/agent runner policy in `bridle.toml` (`[agent]`).
+///
+/// Runner and verification commands live here—never supplied by untrusted RPC callers.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentConfig {
+    #[serde(default)]
+    pub runner_cmd: Vec<String>,
+    #[serde(default)]
+    pub verify_cmd: Vec<String>,
+    #[serde(default)]
+    pub protected_paths: Vec<String>,
+    #[serde(default)]
+    pub require_approval: bool,
+    #[serde(default = "default_max_runtime")]
+    pub max_runtime_seconds: u64,
+    #[serde(default = "default_max_output")]
+    pub max_output_bytes: u64,
+}
+
+impl Default for AgentConfig {
+    fn default() -> Self {
+        Self {
+            runner_cmd: Vec::new(),
+            verify_cmd: Vec::new(),
+            protected_paths: Vec::new(),
+            require_approval: false,
+            max_runtime_seconds: default_max_runtime(),
+            max_output_bytes: default_max_output(),
+        }
+    }
+}
+
+fn default_max_runtime() -> u64 {
+    900
+}
+
+fn default_max_output() -> u64 {
+    65536
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
