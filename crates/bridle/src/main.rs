@@ -11,7 +11,7 @@ use clap::{Parser, Subcommand};
 use serde_json::{Value, json};
 
 #[derive(Debug, Parser)]
-#[command(name = "bridle", about = "Thin CLI client for the Bridle daemon")]
+#[command(name = "bridleos", about = "Thin CLI client for the Bridle daemon")]
 struct Cli {
     /// Unix socket path for bridled.
     #[arg(long, global = true)]
@@ -253,7 +253,7 @@ async fn ensure_daemon_running(socket: &Path, no_autostart: bool) -> Result<(), 
         return Err(format!("bridled is not running on {}", socket.display()).into());
     }
 
-    // Prefer sibling `bridled` binary next to `bridle`, otherwise fall back to PATH.
+    // Prefer sibling `bridled` binary next to `bridleos`, otherwise fall back to PATH.
     let daemon_bin = std::env::current_exe()
         .ok()
         .and_then(|exe| exe.parent().map(|p| p.join("bridled")))

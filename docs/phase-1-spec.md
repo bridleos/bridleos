@@ -1,6 +1,6 @@
 # Bridle — Phase 1 Specification: Microkernel, Manifests & Plugin Runtime
 
-**Goal:** Build a tight, bulletproof, offline-first Rust daemon (`bridled`) and thin CLI (`bridle`) with a Cordis-inspired plugin lifecycle, `libSQL` persistence, and consequence-tiered capability gating—validated against a real **non-coding** project (the music text repository).
+**Goal:** Build a tight, bulletproof, offline-first Rust daemon (`bridled`) and thin CLI (`bridleos`) with a Cordis-inspired plugin lifecycle, `libSQL` persistence, and consequence-tiered capability gating—validated against a real **non-coding** project (the music text repository).
 
 ---
 
@@ -8,7 +8,7 @@
 
 ### In Scope (v0.1)
 - Headless Rust daemon (`bridled`) listening on a local Unix domain socket.
-- Thin CLI client (`bridle`) that connects to (or lazily starts) `bridled`.
+- Thin CLI client (`bridleos`) that connects to (or lazily starts) `bridled`.
 - Cordis-inspired microkernel primitives: hierarchical `Context`, `Fiber`, explicit service `inject`, and reversible `Disposer` teardown.
 - `libSQL` persistence split into **global user DB** and **per-project DB** (`.bridle/state.db`), with snapshot/rollback tables and turn/event logging ready for Phase 2.
 - Project manifest (`.bridle/bridle.toml`) and Plugin manifest (`plugin.toml`).
@@ -85,7 +85,7 @@ Plugin mutations and mounts default to **automatic**, gated strictly by the **co
 
 ### Enforcement Rules
 - **Static check first:** When a plugin is mounted or mutated, the kernel diffs its requested capabilities against the project's `plugin_grants` table in `.bridle/state.db`.
-- **Upgrades trigger prompts:** If a plugin mutation only changes Tier 0/1 behavior (e.g., tweaking `song-to-html` CSS or layout), it hot-reloads immediately after snapshotting the previous version. If it adds a Tier 2 capability (e.g., `store.schema` or `fs.write`), the kernel holds the fiber in `PendingApproval` until the user approves via `bridle plugin approve <id>`.
+- **Upgrades trigger prompts:** If a plugin mutation only changes Tier 0/1 behavior (e.g., tweaking `song-to-html` CSS or layout), it hot-reloads immediately after snapshotting the previous version. If it adds a Tier 2 capability (e.g., `store.schema` or `fs.write`), the kernel holds the fiber in `PendingApproval` until the user approves via `bridleos plugin approve <id>`.
 - **Automatic rollback:** If a hot-reloaded plugin fails its startup health check (`plugin.ping`), the kernel automatically restores the previous snapshot and logs the failure.
 
 ---
@@ -207,13 +207,13 @@ pub trait Classifier: Send + Sync {
 
 Phase 1 is complete when the following end-to-end flow works offline:
 
-1. Run `bridle mount` inside a directory of `.txt` song files with `.bridle/bridle.toml`.
+1. Run `bridleos mount` inside a directory of `.txt` song files with `.bridle/bridle.toml`.
    - `bridled` starts if not running, initializes `.bridle/state.db`, and mounts `song-to-html` automatically (only Tier 0/1 capabilities).
-2. Run `bridle run song.render "my-song.txt"`.
+2. Run `bridleos run song.render "my-song.txt"`.
    - Returns rendered HTML (and/or writes preview artifact).
-3. Edit `song-to-html` (e.g., tweak HTML template) and run `bridle plugin reload song-to-html`.
-   - Hot-reloads without restarting `bridled`; previous version is snapshotted and `bridle plugin rollback song-to-html` cleanly reverts it.
+3. Edit `song-to-html` (e.g., tweak HTML template) and run `bridleos plugin reload song-to-html`.
+   - Hot-reloads without restarting `bridled`; previous version is snapshotted and `bridleos plugin rollback song-to-html` cleanly reverts it.
 4. Add `"fs.write"` to `song-to-html/plugin.toml` and reload.
-   - `bridled` holds the plugin in `PendingApproval` until `bridle plugin approve song-to-html` is run.
-5. Run `bridle unmount`.
+   - `bridled` holds the plugin in `PendingApproval` until `bridleos plugin approve song-to-html` is run.
+5. Run `bridleos unmount`.
    - All plugin fibers dispose cleanly with zero orphan processes.

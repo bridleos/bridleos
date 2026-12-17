@@ -27,7 +27,7 @@ Published as [`bridleos`](crates/bridleos) (entry point) and [`bridleos-core`](c
 - [x] Cargo workspace & [`bridle-core`](crates/bridle-core) microkernel (`Context`, `Fiber`, `Disposer`, `ServiceRegistry`, `EventBus`, `PolicyGate`, and `Classifier` trait seam)
 - [x] [`bridle-store`](crates/bridle-store) (`libSQL` global & project persistence, capability grants, plugin snapshots, KV, audit log, turns)
 - [x] [`bridle-plugin`](crates/bridle-plugin) (TOML manifests, `rpc-stdio` runtime, blue/green hot-reload & rollback, `scaffold`/`validate`/`contract` authoring primitives)
-- [x] [`bridle-rpc`](crates/bridle-rpc), [`bridled`](crates/bridled) headless daemon, and [`bridle`](crates/bridle) thin CLI (with `bridle init` project detection & daemon auto-start)
+- [x] [`bridle-rpc`](crates/bridle-rpc), [`bridled`](crates/bridled) headless daemon, and [`bridleos`](crates/bridle) thin CLI (with `bridleos init` project detection & daemon auto-start)
 - [x] Reference [`song-to-html`](plugins/song-to-html) plugin (plain-text chords/lyrics → standalone HTML)
 
 **Phase 2 (Complete):**
@@ -37,13 +37,13 @@ Published as [`bridleos`](crates/bridleos) (entry point) and [`bridleos-core`](c
 
 **Phase 3 (Complete):**
 - [x] [`bridle-tui`](crates/bridle-tui) keyboard-driven TUI thin client (`ratatui` + `crossterm`) for plugins, hot-reload/rollback, processes, and memory search
-- [x] [`bridle-surface`](crates/bridle-surface) local HTTP/HTML preview & adaptive workspace server (`bridle ui --open` for browser or WebView/Tauri)
+- [x] [`bridle-surface`](crates/bridle-surface) local HTTP/HTML preview & adaptive workspace server (`bridleos ui --open` for browser or WebView/Tauri)
 - [x] [`cactus-whistle`](plugins/cactus-whistle) local voice-input plugin (Cactus Whistle + `pw-record`/`arecord` detection)
 
 **Phase 4 (Complete):**
 - [x] Cactus Needle shadow-mode tool prediction, curated feedback traces (`accepted`/`undone`/`corrected`), LoRA adapter registry, and `cactus finetune` JSONL exporter in [`bridle-store`](crates/bridle-store) & [`bridle-intel`](crates/bridle-intel)
 - [x] Agent-assisted live plugin mutation loop (`plugin.inspect` → atomic isolated staging `validate` → blue/green `plugin.mutate` with Tier 2 approval gating) in [`bridle-plugin`](crates/bridle-plugin)
-- [x] Per-project user rhythm & command habit tracking (`bridle rhythm`)
+- [x] Per-project user rhythm & command habit tracking (`bridleos rhythm`)
 
 ### Quickstart
 
@@ -51,26 +51,26 @@ Published as [`bridleos`](crates/bridleos) (entry point) and [`bridleos-core`](c
 # Run all unit & end-to-end tests (19 tests, offline)
 cargo test
 
-# Install global binaries (`bridled`, `bridle`, `bridle-tui`) into ~/.cargo/bin
+# Install global binaries (`bridled`, `bridleos`, `bridle-tui`) into ~/.cargo/bin
 cargo install --path crates/bridled --offline --force
 cargo install --path crates/bridle --offline --force
 cargo install --path crates/bridle-tui --offline --force
 
 # Initialize any folder (auto-detects music/web-api/godot/blank & auto-starts bridled)
-bridle init ~/Projects/music/oeuvre
+bridleos init ~/Projects/music/oeuvre
 
 # Launch the keyboard-driven TUI or local HTML preview surface
 bridle-tui --project ~/Projects/music/oeuvre
-bridle ui --path ~/Projects/music/oeuvre --open
+bridleos ui --path ~/Projects/music/oeuvre --open
 
 # Run commands, inspect/mutate plugins safely, compact vector memory, and export Needle traces
-bridle run song.render --args '{"file": "sunrise.txt", "theme": "dark"}' --path ~/Projects/music/oeuvre
-bridle plugin inspect song-to-html --path ~/Projects/music/oeuvre
-bridle memory compact --path ~/Projects/music/oeuvre
-bridle memory search "sunrise chords" --path ~/Projects/music/oeuvre
-bridle trace predict "render chords" --path ~/Projects/music/oeuvre
-bridle trace export --path ~/Projects/music/oeuvre
-bridle rhythm --path ~/Projects/music/oeuvre
+bridleos run song.render --args '{"file": "sunrise.txt", "theme": "dark"}' --path ~/Projects/music/oeuvre
+bridleos plugin inspect song-to-html --path ~/Projects/music/oeuvre
+bridleos memory compact --path ~/Projects/music/oeuvre
+bridleos memory search "sunrise chords" --path ~/Projects/music/oeuvre
+bridleos trace predict "render chords" --path ~/Projects/music/oeuvre
+bridleos trace export --path ~/Projects/music/oeuvre
+bridleos rhythm --path ~/Projects/music/oeuvre
 ```
 
 ---

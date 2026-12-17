@@ -6,6 +6,12 @@ license.workspace = true
 publish = false
 description = "Thin CLI client for the Bridle daemon."
 
+[[bin]]
+name = "bridleos"
+path = "src/main.rs"
+# The library crate `bridleos` owns this name in rustdoc output.
+doc = false
+
 [dependencies]
 bridle-core.workspace = true
 bridle-plugin.workspace = true

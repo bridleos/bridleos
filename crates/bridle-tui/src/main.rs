@@ -206,7 +206,7 @@ async fn refresh_state(socket: &Path, app: &mut AppState) {
         }
         app.status_line = format!("{} plugins active", app.plugins.len());
     } else {
-        app.status_line = "Project not mounted (run `bridle init` or `bridle mount`)".into();
+        app.status_line = "Project not mounted (run `bridleos init` or `bridleos mount`)".into();
     }
 
     if let Ok(procs) = call_daemon(
