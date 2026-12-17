@@ -524,6 +524,48 @@ impl ProjectStore {
         }
     }
 
+    /// Atomically transition a run's status only if it currently matches `expected_status` (CAS).
+    /// Returns `true` if the transition succeeded, `false` if another caller already moved it.
+    pub async fn transition_agent_run_status(
+        &self,
+        run_id: &str,
+        expected_status: &str,
+        new_status: &str,
+    ) -> Result<bool> {
+        let affected = self
+            .conn
+            .execute(
+                "UPDATE agent_runs
+                 SET status = ?3, updated_at = unixepoch()
+                 WHERE run_id = ?1 AND status = ?2",
+                params![run_id, expected_status, new_status],
+            )
+            .await?;
+        Ok(affected == 1)
+    }
+
+    /// List recent agent runs for this project (newest first), used by webapps to populate
+    /// run history and the `blocked` approval queue across reloads or restarts.
+    pub async fn list_agent_runs(&self, limit: i64) -> Result<Vec<AgentRunRecord>> {
+        let mut rows = self
+            .conn
+            .query(
+                "SELECT run_id, idempotency_key, objective, base_revision, workspace_dir, status,
+                        summary, changed_files_json, diff_text, verification_json, usage_json,
+                        error, created_at, updated_at
+                 FROM agent_runs
+                 ORDER BY created_at DESC, rowid DESC
+                 LIMIT ?1",
+                params![limit],
+            )
+            .await?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().await? {
+            out.push(row_to_agent_run(&row)?);
+        }
+        Ok(out)
+    }
+
     pub async fn append_run_event(
         &self,
         run_id: &str,

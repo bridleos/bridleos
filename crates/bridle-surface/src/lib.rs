@@ -50,6 +50,7 @@ pub const ALLOWED_WEB_RPC_METHODS: &[&str] = &[
     "intel.route",
     "process.list",
     "agent.start",
+    "agent.list",
     "agent.status",
     "agent.result",
     "agent.events",

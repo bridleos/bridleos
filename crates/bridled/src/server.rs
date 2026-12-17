@@ -248,6 +248,7 @@ impl Daemon {
             "api.stop" => self.handle_api_stop(params).await,
             "api.info" => self.handle_api_info(params).await,
             "agent.start" => self.handle_agent_start(params).await,
+            "agent.list" => self.handle_agent_list(params).await,
             "agent.status" => self.handle_agent_status(params).await,
             "agent.result" => self.handle_agent_result(params).await,
             "agent.events" => self.handle_agent_events(params).await,
@@ -1315,28 +1316,53 @@ impl Daemon {
             .await
             .map_err(|e| (-32000, e.to_string()))?
             .ok_or_else(|| (-32004, format!("run not found: {run_id}")))?;
-        if run.status != "blocked" {
+
+        // Atomic CAS `blocked -> queued` BEFORE any await so concurrent double-clicks or
+        // approve-vs-deny races can never launch two runs.
+        let claimed = store
+            .transition_agent_run_status(run_id, "blocked", "queued")
+            .await
+            .map_err(|e| (-32000, e.to_string()))?;
+        if !claimed {
             return Err((
                 -32000,
-                format!("run '{run_id}' is '{}', not 'blocked'", run.status),
+                format!("run '{run_id}' is no longer 'blocked' (current: '{}')", run.status),
             ));
         }
 
         let _ = store
             .append_run_event(run_id, "run.approved", &json!({ "actor": "user" }))
             .await;
-        let base_revision = self
+        let base_revision = match self
             .launch_confined_run(
                 &path,
                 run_id,
                 &run.objective,
                 agent_cfg,
                 project_ctx,
-                store,
+                store.clone(),
                 plugins,
                 active_runs,
             )
-            .await?;
+            .await
+        {
+            Ok(rev) => rev,
+            Err(err) => {
+                let _ = store
+                    .update_agent_run(
+                        run_id,
+                        "failed",
+                        "",
+                        &[],
+                        "",
+                        &json!([]),
+                        &json!("unknown"),
+                        Some(&err.1),
+                    )
+                    .await;
+                return Err(err);
+            }
+        };
         Ok(json!({
             "run_id": run_id,
             "status": "running",
@@ -1358,15 +1384,14 @@ impl Daemon {
                 .ok_or_else(|| (-32004, format!("project not mounted: {}", path.display())))?;
             (proj.project_ctx.clone(), proj.store.clone())
         };
-        let run = store
-            .get_agent_run(run_id)
+        let claimed = store
+            .transition_agent_run_status(run_id, "blocked", "cancelled")
             .await
-            .map_err(|e| (-32000, e.to_string()))?
-            .ok_or_else(|| (-32004, format!("run not found: {run_id}")))?;
-        if run.status != "blocked" {
+            .map_err(|e| (-32000, e.to_string()))?;
+        if !claimed {
             return Err((
                 -32000,
-                format!("run '{run_id}' is '{}', not 'blocked'", run.status),
+                format!("run '{run_id}' is not 'blocked' or not found"),
             ));
         }
         store
@@ -1395,6 +1420,27 @@ impl Daemon {
             }),
         ));
         Ok(json!({ "run_id": run_id, "status": "cancelled", "reason": reason }))
+    }
+
+    async fn handle_agent_list(&self, params: Value) -> Result<Value, (i64, String)> {
+        let path = canonical_project_path(&params)?;
+        let limit = params
+            .get("limit")
+            .and_then(Value::as_i64)
+            .unwrap_or(50)
+            .clamp(1, 200);
+        let store = {
+            let projects = self.projects.read().await;
+            let proj = projects
+                .get(&path)
+                .ok_or_else(|| (-32004, format!("project not mounted: {}", path.display())))?;
+            proj.store.clone()
+        };
+        let runs = store
+            .list_agent_runs(limit)
+            .await
+            .map_err(|e| (-32000, e.to_string()))?;
+        Ok(json!({ "runs": runs }))
     }
 
     async fn handle_agent_status(&self, params: Value) -> Result<Value, (i64, String)> {
