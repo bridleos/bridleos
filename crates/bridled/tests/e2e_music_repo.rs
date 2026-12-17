@@ -13,14 +13,17 @@ async fn end_to_end_music_repo_over_unix_socket() {
     let project_dir = tmp.path().join("my-songs");
     std::fs::create_dir_all(project_dir.join(".bridle")).unwrap();
 
-    // Point bridle.toml at the repo's reference plugins/song-to-html directory.
+    // Copy the reference plugins/song-to-html directory into tmp so mutation tests never touch repo files.
     let workspace_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .unwrap()
         .parent()
         .unwrap()
         .to_path_buf();
-    let song_plugin_dir = workspace_root.join("plugins/song-to-html");
+    let repo_song_plugin = workspace_root.join("plugins/song-to-html");
+    let song_plugin_dir = tmp.path().join("song-to-html");
+    let (song_files, _) = bridle_plugin::bundle_plugin_dir(&repo_song_plugin).unwrap();
+    bridle_plugin::restore_plugin_files(&song_plugin_dir, &song_files).unwrap();
 
     let bridle_toml = format!(
         r#"[project]
@@ -176,7 +179,7 @@ enabled = true
     assert_eq!(inspected["plugin_id"], "song-to-html");
     assert!(inspected["files"]["main.py"].as_str().unwrap().contains("render_song_html"));
 
-    // Broken patch must be rejected in staging without touching disk or the live plugin.
+    // Mutating an unsandboxed stdio plugin must NOT execute the new code before user approval.
     let bad_mutate = call_daemon(
         &sock,
         "plugin.mutate",
@@ -188,7 +191,7 @@ enabled = true
     )
     .await
     .unwrap();
-    assert_eq!(bad_mutate["status"], "validation_failed");
+    assert_eq!(bad_mutate["status"], "pending_approval");
 
     let pred = call_daemon(
         &sock,

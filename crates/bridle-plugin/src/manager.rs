@@ -779,14 +779,35 @@ impl PluginManager {
             }
         }
 
-        // 3. Dry-run validate (manifest parse + PolicyGate + init + ping for auto-approved).
-        let granted = self
-            .global_store
-            .list_grants(&self.project_key, plugin_id)
-            .await?;
-        let report = validate_plugin_dir(staging.path(), &granted).await;
-        if !report.valid {
-            return Ok(MutationOutcome::ValidationFailed { report });
+        // 3. Dry-run validate — NEVER execute unsandboxed stdio code whose staged hash
+        // is not yet trusted in GlobalStore!
+        let (_, staged_hash) = bundle_plugin_dir(staging.path())?;
+        let is_stdio = matches!(
+            staged_manifest.runtime.kind,
+            RuntimeKind::RpcStdio | RuntimeKind::McpStdio
+        );
+        let staged_trusted = if is_stdio {
+            self.global_store
+                .is_plugin_bundle_trusted(
+                    &self.project_key,
+                    plugin_id,
+                    &staged_hash,
+                    &staged_manifest.runtime.provide,
+                )
+                .await?
+        } else {
+            true
+        };
+
+        if staged_trusted {
+            let granted = self
+                .global_store
+                .list_grants(&self.project_key, plugin_id)
+                .await?;
+            let report = validate_plugin_dir(staging.path(), &granted).await;
+            if !report.valid {
+                return Ok(MutationOutcome::ValidationFailed { report });
+            }
         }
 
         // 4. Apply validated files to the real plugin directory and run blue/green reload.

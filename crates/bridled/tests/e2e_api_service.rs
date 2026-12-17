@@ -243,6 +243,89 @@ source = "{}"
     assert!(sse_resp.contains("\"command\":\"demo.ping\""));
 
     surface.shutdown();
+
+    // 5. Verify daemon-owned `api.start` / `api.info` / `api.stop` succeeds when `api-http-ws` is mounted & approved.
+    let api_src = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("plugins/api-http-ws");
+    let cwd2 = tmp.path().join("app-with-api");
+    std::fs::create_dir_all(&cwd2).unwrap();
+    std::fs::write(
+        cwd2.join("bridle.toml"),
+        format!(
+            r#"[app]
+name = "api-app"
+default_surface = "web"
+
+[surface.web]
+ui_plugin = "ui-demo"
+bind = "127.0.0.1:0"
+
+[[plugins]]
+id = "api-http-ws"
+source = "{}"
+role = "host"
+
+[[plugins]]
+id = "ui-demo"
+source = "{}"
+"#,
+            api_src.display(),
+            ui_src.display()
+        ),
+    )
+    .unwrap();
+    materialize_plugins(
+        &cwd2,
+        &BootstrapOptions {
+            cache_dir: Some(tmp.path().join("cache2")),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let cwd2_str = std::fs::canonicalize(&cwd2).unwrap().display().to_string();
+    let _ = call_daemon(&socket, "project.mount", json!({ "path": cwd2_str }))
+        .await
+        .unwrap();
+    let app_ok = call_daemon(
+        &socket,
+        "plugin.approve",
+        json!({
+            "path": cwd2_str,
+            "plugin_id": "api-http-ws",
+            "capabilities": ["process.spawn", "service.provide.host"],
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(app_ok["status"], "active");
+
+    let started = call_daemon(&socket, "api.start", json!({ "path": cwd2_str }))
+        .await
+        .unwrap();
+    assert_eq!(started["running"], true);
+    let addr: std::net::SocketAddr = started["addr"].as_str().unwrap().parse().unwrap();
+    let page = raw_http(
+        addr,
+        "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(page.starts_with("HTTP/1.1 200 OK"));
+    assert!(page.contains("Demo UI"));
+
+    let info = call_daemon(&socket, "api.info", json!({ "path": cwd2_str }))
+        .await
+        .unwrap();
+    assert_eq!(info["running"], true);
+
+    let stopped = call_daemon(&socket, "api.stop", json!({ "path": cwd2_str }))
+        .await
+        .unwrap();
+    assert_eq!(stopped["stopped"], true);
+
     let _ = call_daemon(&socket, "daemon.shutdown", json!({})).await;
     let _ = server_task.await;
 }

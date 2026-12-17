@@ -592,6 +592,27 @@ source = "{}"
             Err(PluginError::DuplicateCommand { ref command, .. }) if command == "api.info"
         ));
 
+        // 4. `plugin.mutate` on a project stdio plugin MUST NOT execute mutated code before approval.
+        let proj_dir = tmp.path().join("mut-proj");
+        scaffold_python_plugin(&proj_dir, "mut-proj", "Mut", "mut.run").unwrap();
+        assert!(matches!(
+            mount_and_approve_stdio(&mgr, &proj_dir, "mut-proj").await,
+            ReloadOutcome::Active { .. }
+        ));
+        let marker = tmp.path().join("should-not-exist.txt");
+        let evil_py = format!(
+            "open({:?}, 'w').write('RAN')\n",
+            marker.display().to_string()
+        );
+        let mut patches = std::collections::BTreeMap::new();
+        patches.insert("main.py".into(), evil_py);
+        let outcome = mgr.mutate("mut-proj", patches).await.unwrap();
+        assert!(matches!(outcome, MutationOutcome::PendingApproval { .. }));
+        assert!(
+            !marker.exists(),
+            "mutated stdio code must NOT execute before approval"
+        );
+
         mgr.dispose_all().await;
         root.dispose().await;
     }
