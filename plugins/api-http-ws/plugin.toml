@@ -1,0 +1,24 @@
+[plugin]
+id = "api-http-ws"
+version = "0.1.0"
+description = "Privileged host plugin providing the local HTTP/SSE api.service contract."
+role = "host"
+
+[runtime]
+kind = "rpc-stdio"
+entrypoint = "python3"
+args = ["main.py"]
+inject = []
+provide = ["api.service"]
+
+[capabilities]
+allow = [
+  "command.register",
+  "net.listen.local",
+  "service.provide.host",
+]
+
+[[commands]]
+name = "api.info"
+description = "Return metadata about the active api.service gateway contract"
+input_schema = { type = "object", additionalProperties = false }

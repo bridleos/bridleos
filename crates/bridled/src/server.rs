@@ -1,9 +1,10 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
-use bridle_core::{Capability, Context, PluginRole};
+use bridle_core::{Capability, Context, Event, PluginRole};
 use bridle_intel::{
     Embedder, HybridClassifier, LocalHashEmbedder, ModelRouter, NeedlePredictor,
     compact_recent_turns,
@@ -16,6 +17,58 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{RwLock, watch};
 use tracing::{error, info, warn};
+
+const MAX_BUFFERED_EVENTS: usize = 1000;
+
+#[derive(Debug, Clone, serde::Serialize)]
+struct SequencedEvent {
+    seq: u64,
+    topic: String,
+    source: String,
+    payload: Value,
+}
+
+struct EventLog {
+    next_seq: AtomicU64,
+    events: RwLock<VecDeque<SequencedEvent>>,
+}
+
+impl EventLog {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            next_seq: AtomicU64::new(1),
+            events: RwLock::new(VecDeque::with_capacity(MAX_BUFFERED_EVENTS)),
+        })
+    }
+
+    async fn push(&self, ev: Event) -> SequencedEvent {
+        let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
+        let item = SequencedEvent {
+            seq,
+            topic: ev.topic,
+            source: ev.source,
+            payload: ev.payload,
+        };
+        let mut guard = self.events.write().await;
+        if guard.len() >= MAX_BUFFERED_EVENTS {
+            guard.pop_front();
+        }
+        guard.push_back(item.clone());
+        item
+    }
+
+    async fn list(&self, after_seq: u64, topic_prefix: &str, limit: usize) -> (Vec<SequencedEvent>, u64) {
+        let guard = self.events.read().await;
+        let latest_seq = guard.back().map_or(0, |e| e.seq);
+        let items = guard
+            .iter()
+            .filter(|e| e.seq > after_seq && e.topic.starts_with(topic_prefix))
+            .take(limit)
+            .cloned()
+            .collect();
+        (items, latest_seq)
+    }
+}
 
 struct MountedProject {
     name: String,
@@ -34,23 +87,37 @@ pub struct Daemon {
     needle: NeedlePredictor,
     started_at: Instant,
     projects: RwLock<HashMap<PathBuf, MountedProject>>,
+    event_log: Arc<EventLog>,
     shutdown_tx: watch::Sender<bool>,
 }
 
 impl Daemon {
+    fn spawn_event_collector(root_ctx: &Context, event_log: Arc<EventLog>) {
+        let mut sub = root_ctx.subscribe("");
+        tokio::spawn(async move {
+            while let Some(ev) = sub.recv().await {
+                event_log.push(ev).await;
+            }
+        });
+    }
+
     pub async fn new(global_db_path: impl AsRef<Path>) -> Result<Arc<Self>, String> {
         let global_store = GlobalStore::open(global_db_path)
             .await
             .map_err(|e| e.to_string())?;
         let (shutdown_tx, _) = watch::channel(false);
+        let root_ctx = Context::root();
+        let event_log = EventLog::new();
+        Self::spawn_event_collector(&root_ctx, event_log.clone());
         Ok(Arc::new(Self {
-            root_ctx: Context::root(),
+            root_ctx,
             global_store,
             embedder: LocalHashEmbedder,
             router: ModelRouter::new(Arc::new(HybridClassifier::from_env())),
             needle: NeedlePredictor::default(),
             started_at: Instant::now(),
             projects: RwLock::new(HashMap::new()),
+            event_log,
             shutdown_tx,
         }))
     }
@@ -60,14 +127,18 @@ impl Daemon {
             .await
             .map_err(|e| e.to_string())?;
         let (shutdown_tx, _) = watch::channel(false);
+        let root_ctx = Context::root();
+        let event_log = EventLog::new();
+        Self::spawn_event_collector(&root_ctx, event_log.clone());
         Ok(Arc::new(Self {
-            root_ctx: Context::root(),
+            root_ctx,
             global_store,
             embedder: LocalHashEmbedder,
             router: ModelRouter::new(Arc::new(HybridClassifier::offline_only())),
             needle: NeedlePredictor::default(),
             started_at: Instant::now(),
             projects: RwLock::new(HashMap::new()),
+            event_log,
             shutdown_tx,
         }))
     }
@@ -113,9 +184,12 @@ impl Daemon {
             "plugin.inspect" => self.handle_plugin_inspect(params).await,
             "plugin.mutate" => self.handle_plugin_mutate(params).await,
             "plugin.contract" => Ok(plugin_contract()),
+            "plugin.assets_dir" => self.handle_plugin_assets_dir(params).await,
             "command.list" => self.handle_command_list(params).await,
             "command.run" => self.handle_command_run(params).await,
             "service.list" => self.handle_service_list(params).await,
+            "events.list" => self.handle_events_list(params).await,
+            "events.emit" => self.handle_events_emit(params).await,
             "memory.compact" => self.handle_memory_compact(params).await,
             "memory.search" => self.handle_memory_search(params).await,
             "intel.route" => self.handle_intel_route(params).await,
@@ -340,6 +414,54 @@ impl Daemon {
         Ok(outcome_to_json(outcome))
     }
 
+    async fn handle_plugin_assets_dir(&self, params: Value) -> Result<Value, (i64, String)> {
+        let path = canonical_project_path(&params)?;
+        let plugin_id = require_str(&params, "plugin_id")?;
+        let projects = self.projects.read().await;
+        let proj = projects
+            .get(&path)
+            .ok_or_else(|| (-32004, format!("project not mounted: {}", path.display())))?;
+        let dir = proj
+            .plugins
+            .assets_dir_for(plugin_id)
+            .await
+            .map(|p| p.display().to_string());
+        Ok(json!({ "plugin_id": plugin_id, "assets_dir": dir }))
+    }
+
+    async fn handle_events_list(&self, params: Value) -> Result<Value, (i64, String)> {
+        let after_seq = params
+            .get("after_seq")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let topic_prefix = params
+            .get("topic_prefix")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let limit = params
+            .get("limit")
+            .and_then(Value::as_u64)
+            .unwrap_or(100)
+            .min(500) as usize;
+        let (events, latest_seq) = self.event_log.list(after_seq, topic_prefix, limit).await;
+        Ok(json!({
+            "events": events,
+            "latest_seq": latest_seq,
+        }))
+    }
+
+    async fn handle_events_emit(&self, params: Value) -> Result<Value, (i64, String)> {
+        let topic = require_str(&params, "topic")?;
+        let source = params
+            .get("source")
+            .and_then(Value::as_str)
+            .unwrap_or("rpc");
+        let payload = params.get("payload").cloned().unwrap_or_else(|| json!({}));
+        let ev = Event::new(topic, source, payload);
+        self.root_ctx.emit(ev);
+        Ok(json!({ "emitted": true }))
+    }
+
     async fn handle_command_list(&self, params: Value) -> Result<Value, (i64, String)> {
         let path = canonical_project_path(&params)?;
         let projects = self.projects.read().await;
@@ -398,6 +520,16 @@ impl Daemon {
                 default_feedback,
             )
             .await;
+
+        proj.project_ctx.emit(Event::new(
+            "command.completed",
+            "bridled",
+            json!({
+                "project": proj.name,
+                "command": command,
+                "outcome": outcome_label,
+            }),
+        ));
 
         result.map_err(|e| (-32000, e.to_string()))
     }

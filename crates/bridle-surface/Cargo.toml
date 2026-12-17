@@ -9,6 +9,7 @@ description = "Lightweight local HTTP/HTML preview and adaptive panel server for
 [dependencies]
 bridle-rpc.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 

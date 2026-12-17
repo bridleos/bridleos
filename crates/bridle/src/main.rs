@@ -121,12 +121,15 @@ enum Commands {
         #[command(subcommand)]
         action: ProcessCommands,
     },
-    /// Launch the local HTML preview & adaptive workspace surface (for browser or WebView).
+    /// Launch the local `api.service` HTTP/SSE gateway serving a static UI bundle (or fallback shell).
     Ui {
         #[arg(long, default_value = ".")]
         path: PathBuf,
         #[arg(long, default_value_t = 7878)]
         port: u16,
+        /// Optional static `dist/` directory (auto-resolved from `[surface.web].ui_plugin` if omitted).
+        #[arg(long)]
+        ui_dir: Option<PathBuf>,
         /// Open the surface URL automatically with xdg-open.
         #[arg(long, default_value_t = false)]
         open: bool,
@@ -695,14 +698,47 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 print_json(&res);
             }
         },
-        Commands::Ui { path, port, open } => {
+        Commands::Ui {
+            path,
+            port,
+            ui_dir,
+            open,
+        } => {
             ensure_daemon_running(&socket, cli.no_autostart).await?;
-            let url = format!("http://127.0.0.1:{port}");
-            println!("Bridle workspace surface running at {url} (Ctrl+C to stop)");
+            let resolved_ui_dir = if ui_dir.is_some() {
+                ui_dir
+            } else if let Ok((manifest, _)) = bridle_plugin::ProjectManifest::load_from_dir(&path)
+                && let Some(web) = manifest.surface.web
+                && let Some(ui_plugin) = web.ui_plugin
+                && let Ok(res) = call_daemon(
+                    &socket,
+                    "plugin.assets_dir",
+                    json!({ "path": resolve_path(&path), "plugin_id": ui_plugin }),
+                )
+                .await
+            {
+                res.get("assets_dir").and_then(Value::as_str).map(PathBuf::from)
+            } else {
+                None
+            };
+
+            let handle = bridle_surface::start_surface(bridle_surface::SurfaceConfig {
+                socket_path: socket,
+                project_path: path,
+                ui_dir: resolved_ui_dir,
+                bind_addr: format!("127.0.0.1:{port}"),
+                auth_token: None,
+            })
+            .await?;
+            println!(
+                "BridleOS api.service running at {} (Ctrl+C to stop)",
+                handle.url
+            );
             if open {
-                let _ = std::process::Command::new("xdg-open").arg(&url).spawn();
+                let _ = std::process::Command::new("xdg-open").arg(&handle.url).spawn();
             }
-            bridle_surface::serve_surface(socket, path, port).await?;
+            let _ = tokio::signal::ctrl_c().await;
+            handle.shutdown();
         }
     }
 
