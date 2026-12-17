@@ -32,6 +32,25 @@ pub enum PluginError {
         capabilities: Vec<Capability>,
     },
 
+    #[error("invalid arguments for command '{command}': {}", errors.join("; "))]
+    InvalidArguments {
+        command: String,
+        errors: Vec<String>,
+    },
+
+    #[error("command '{command}' requires ungranted capability '{capability}'")]
+    MissingCapability {
+        command: String,
+        capability: Capability,
+    },
+
+    #[error("privileged service violation for '{service}' by plugin '{plugin_id}': {reason}")]
+    PrivilegedServiceViolation {
+        service: String,
+        plugin_id: String,
+        reason: String,
+    },
+
     #[error("not found: {0}")]
     NotFound(String),
 

@@ -227,3 +227,79 @@ impl PluginRuntime for StdioRpcRuntime {
         }))
     }
 }
+
+/// Static asset bundle instance for `kind = "static-assets"` UI plugins.
+///
+/// Validates that the declared `assets_dir` exists on disk and exposes no executable commands.
+pub struct StaticAssetsInstance {
+    plugin_id: String,
+    assets_path: std::path::PathBuf,
+}
+
+impl StaticAssetsInstance {
+    pub fn assets_path(&self) -> &Path {
+        &self.assets_path
+    }
+}
+
+#[async_trait]
+impl PluginInstance for StaticAssetsInstance {
+    async fn init(&self) -> Result<()> {
+        if self.assets_path.is_dir() {
+            Ok(())
+        } else {
+            Err(PluginError::HealthCheckFailed {
+                plugin_id: self.plugin_id.clone(),
+                reason: format!(
+                    "static assets directory not found: {}",
+                    self.assets_path.display()
+                ),
+            })
+        }
+    }
+
+    async fn ping(&self) -> Result<()> {
+        self.init().await
+    }
+
+    async fn call_command(&self, command: &str, _args: Value) -> Result<Value> {
+        Err(PluginError::NotFound(format!(
+            "static-assets plugin '{}' does not expose command '{command}'",
+            self.plugin_id
+        )))
+    }
+
+    async fn shutdown(&self) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// Runtime implementation for `kind = "static-assets"` UI plugins.
+#[derive(Debug, Clone, Default)]
+pub struct StaticAssetsRuntime;
+
+#[async_trait]
+impl PluginRuntime for StaticAssetsRuntime {
+    async fn spawn(
+        &self,
+        manifest: &PluginManifest,
+        plugin_dir: &Path,
+    ) -> Result<Box<dyn PluginInstance>> {
+        if manifest.runtime.kind != RuntimeKind::StaticAssets {
+            return Err(PluginError::UnsupportedRuntime(format!(
+                "{:?}",
+                manifest.runtime.kind
+            )));
+        }
+        let rel = manifest
+            .runtime
+            .assets_dir
+            .as_deref()
+            .unwrap_or("./dist");
+        let assets_path = plugin_dir.join(rel);
+        Ok(Box::new(StaticAssetsInstance {
+            plugin_id: manifest.plugin.id.clone(),
+            assets_path,
+        }))
+    }
+}

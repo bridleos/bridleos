@@ -15,7 +15,10 @@ pub mod fiber;
 pub mod intelligence;
 pub mod service;
 
-pub use capability::{Capability, CapabilitySet, ConsequenceTier, PolicyDecision, PolicyGate};
+pub use capability::{
+    Capability, CapabilitySet, ConsequenceTier, PRIVILEGED_HOST_SERVICES, PluginRole,
+    PolicyDecision, PolicyGate, is_privileged_host_service,
+};
 pub use context::{Context, Plugin, PluginSpec};
 pub use error::{KernelError, Result};
 pub use event::{Event, EventBus, Subscription};

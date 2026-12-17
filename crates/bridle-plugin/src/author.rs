@@ -5,8 +5,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::error::Result;
+use crate::manager::CompositeRuntime;
 use crate::manifest::PluginManifest;
-use crate::runtime::{PluginRuntime, StdioRpcRuntime};
+use crate::runtime::PluginRuntime;
 
 /// Structured output from `validate_plugin_dir`, designed so an agent or user
 /// gets immediate, actionable diagnostics before swapping a live plugin.
@@ -127,12 +128,13 @@ pub async fn validate_plugin_dir(
         }
     };
 
-    let requires_approval = match PolicyGate::evaluate(&manifest.capability_set(), granted) {
-        PolicyDecision::RequiresApproval { pending } => pending,
-        _ => vec![],
-    };
+    let requires_approval =
+        match PolicyGate::evaluate(&manifest.effective_capabilities(None), granted) {
+            PolicyDecision::RequiresApproval { pending } => pending,
+            _ => vec![],
+        };
 
-    let runtime = StdioRpcRuntime::default();
+    let runtime = CompositeRuntime::default();
     let instance = match runtime.spawn(&manifest, dir).await {
         Ok(inst) => inst,
         Err(err) => {
@@ -180,7 +182,9 @@ pub async fn validate_plugin_dir(
 pub fn plugin_contract() -> Value {
     json!({
         "manifest_file": "plugin.toml",
-        "runtimes": ["rpc-stdio", "mcp-stdio", "wasm"],
+        "runtimes": ["rpc-stdio", "mcp-stdio", "static-assets", "wasm"],
+        "roles": ["project", "host"],
+        "privileged_host_services": bridle_core::PRIVILEGED_HOST_SERVICES,
         "wire_protocol": {
             "framing": "newline-delimited JSON-RPC 2.0 over stdin/stdout",
             "required_methods": {
@@ -191,10 +195,10 @@ pub fn plugin_contract() -> Value {
         },
         "capability_tiers": {
             "tier_0_auto": ["ui.view", "ui.layout", "command.register", "events.subscribe"],
-            "tier_1_sandboxed": ["fs.read", "store.read", "events.emit"],
+            "tier_1_sandboxed": ["fs.read", "store.read", "events.emit", "net.listen.local"],
             "tier_2_approval_required": [
                 "fs.write", "fs.outside_project", "store.write", "store.schema",
-                "process.spawn", "net.outbound"
+                "process.spawn", "net.outbound", "net.listen.any", "service.provide.host"
             ]
         },
         "authoring_rules": [

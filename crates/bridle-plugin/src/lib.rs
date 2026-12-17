@@ -7,12 +7,14 @@ pub mod manager;
 pub mod manifest;
 pub mod mcp;
 pub mod runtime;
+pub mod schema;
 pub mod supervisor;
 
 pub use author::{ValidationReport, plugin_contract, scaffold_python_plugin, validate_plugin_dir};
 pub use error::{PluginError, Result};
 pub use manager::{
-    CompositeRuntime, MutationOutcome, PluginInspection, PluginManager, ReloadOutcome,
+    CommandCatalogEntry, CompositeRuntime, MutationOutcome, PluginInspection, PluginManager,
+    ReloadOutcome, ServiceCatalogEntry,
 };
 pub use manifest::{
     CapabilitiesConfig, CommandSpec, IntelligenceConfig, PluginManifest, PluginMeta,
@@ -20,7 +22,11 @@ pub use manifest::{
     bundle_plugin_dir, restore_plugin_files,
 };
 pub use mcp::{McpStdioInstance, McpStdioRuntime};
-pub use runtime::{PluginInstance, PluginRuntime, StdioRpcInstance, StdioRpcRuntime};
+pub use runtime::{
+    PluginInstance, PluginRuntime, StaticAssetsInstance, StaticAssetsRuntime, StdioRpcInstance,
+    StdioRpcRuntime,
+};
+pub use schema::validate_json_schema;
 pub use supervisor::{ProcessInfo, ProcessSupervisor};
 
 #[cfg(test)]
@@ -132,6 +138,212 @@ mod tests {
         assert!(matches!(rolled, ReloadOutcome::Active { .. }));
 
         // 9. Clean teardown.
+        mgr.dispose_all().await;
+        root.dispose().await;
+    }
+
+    #[tokio::test]
+    async fn m1_typed_command_schema_validation_rejects_bad_args() {
+        let tmp = tempdir().unwrap();
+        let plugin_dir = tmp.path().join("typed-tool");
+        scaffold_python_plugin(&plugin_dir, "typed-tool", "Typed echo", "tool.echo").unwrap();
+
+        // Append a JSON Schema to the command in plugin.toml.
+        let manifest_path = plugin_dir.join("plugin.toml");
+        let mut toml = std::fs::read_to_string(&manifest_path).unwrap();
+        toml.push_str(
+            r#"
+[commands.input_schema]
+type = "object"
+required = ["path", "count"]
+additionalProperties = false
+
+[commands.input_schema.properties.path]
+type = "string"
+minLength = 1
+
+[commands.input_schema.properties.count]
+type = "integer"
+minimum = 1
+"#,
+        );
+        std::fs::write(&manifest_path, toml).unwrap();
+
+        let root = Context::root();
+        let store = Arc::new(ProjectStore::open_in_memory().await.unwrap());
+        let mgr = PluginManager::new(root.clone(), store);
+
+        assert!(matches!(
+            mgr.mount_or_reload(&plugin_dir).await.unwrap(),
+            ReloadOutcome::Active { .. }
+        ));
+
+        // Catalog exposes the schema.
+        let catalog = mgr.list_commands().await;
+        assert_eq!(catalog.len(), 1);
+        assert!(catalog[0].input_schema.is_some());
+
+        // Invalid args are rejected before dispatching to the plugin.
+        let bad = mgr
+            .call_command("tool.echo", json!({ "path": "", "extra": true }))
+            .await;
+        assert!(matches!(bad, Err(PluginError::InvalidArguments { .. })));
+
+        // Valid args dispatch cleanly.
+        let ok = mgr
+            .call_command("tool.echo", json!({ "path": "src/lib.rs", "count": 3 }))
+            .await
+            .unwrap();
+        assert_eq!(ok["echo"]["path"], "src/lib.rs");
+
+        mgr.dispose_all().await;
+        root.dispose().await;
+    }
+
+    #[tokio::test]
+    async fn m1_host_service_privilege_gating_and_inject() {
+        let tmp = tempdir().unwrap();
+        let api_dir = tmp.path().join("api-http-ws");
+        scaffold_python_plugin(&api_dir, "api-http-ws", "API gateway", "api.info").unwrap();
+
+        // 1. A project-role plugin trying to provide `api.service` is rejected immediately.
+        let manifest_path = api_dir.join("plugin.toml");
+        let base_toml = std::fs::read_to_string(&manifest_path).unwrap();
+        let project_priv_toml = base_toml.replace("inject = []", "inject = []\nprovide = [\"api.service\"]");
+        std::fs::write(&manifest_path, &project_priv_toml).unwrap();
+
+        let root = Context::root();
+        let store = Arc::new(ProjectStore::open_in_memory().await.unwrap());
+        let mgr = PluginManager::new(root.clone(), store);
+
+        let denied = mgr.mount_or_reload(&api_dir).await;
+        assert!(matches!(
+            denied,
+            Err(PluginError::PrivilegedServiceViolation { ref service, .. }) if service == "api.service"
+        ));
+
+        // 2. With role = "host", it is held in PendingApproval for `service.provide.host`.
+        let host_toml = project_priv_toml.replace(
+            "id = \"api-http-ws\"",
+            "id = \"api-http-ws\"\nrole = \"host\"",
+        );
+        std::fs::write(&manifest_path, &host_toml).unwrap();
+
+        let pending = mgr.mount_or_reload(&api_dir).await.unwrap();
+        assert_eq!(
+            pending,
+            ReloadOutcome::PendingApproval {
+                plugin_id: "api-http-ws".into(),
+                pending: vec![Capability::ServiceProvideHost],
+            }
+        );
+
+        // 3. Approving `service.provide.host` activates it and registers `api.service`.
+        let active = mgr
+            .approve("api-http-ws", &[Capability::ServiceProvideHost], "user")
+            .await
+            .unwrap();
+        assert!(matches!(active, ReloadOutcome::Active { .. }));
+
+        let services = mgr.list_services().await;
+        assert_eq!(services.len(), 1);
+        assert_eq!(services[0].service, "api.service");
+        assert!(services[0].privileged);
+
+        // 4. A downstream plugin with `inject = ["api.service"]` now mounts cleanly.
+        let consumer_dir = tmp.path().join("consumer");
+        scaffold_python_plugin(&consumer_dir, "consumer", "Consumer", "consumer.ping").unwrap();
+        let c_manifest = consumer_dir.join("plugin.toml");
+        let c_toml = std::fs::read_to_string(&c_manifest)
+            .unwrap()
+            .replace("inject = []", "inject = [\"api.service\"]");
+        std::fs::write(&c_manifest, c_toml).unwrap();
+
+        assert!(matches!(
+            mgr.mount_or_reload(&consumer_dir).await.unwrap(),
+            ReloadOutcome::Active { .. }
+        ));
+
+        // 5. A rogue project plugin cannot shadow a custom service provided by a host plugin.
+        let host_custom_dir = tmp.path().join("host-custom");
+        scaffold_python_plugin(&host_custom_dir, "host-custom", "Host svc", "hc.run").unwrap();
+        let hc_manifest = host_custom_dir.join("plugin.toml");
+        let hc_toml = std::fs::read_to_string(&hc_manifest)
+            .unwrap()
+            .replace("id = \"host-custom\"", "id = \"host-custom\"\nrole = \"host\"")
+            .replace("inject = []", "inject = []\nprovide = [\"custom.bus\"]");
+        std::fs::write(&hc_manifest, hc_toml).unwrap();
+        let _ = mgr.mount_or_reload(&host_custom_dir).await.unwrap();
+        assert!(matches!(
+            mgr.approve("host-custom", &[Capability::ServiceProvideHost], "user")
+                .await
+                .unwrap(),
+            ReloadOutcome::Active { .. }
+        ));
+
+        let rogue_dir = tmp.path().join("rogue");
+        scaffold_python_plugin(&rogue_dir, "rogue", "Rogue", "rogue.run").unwrap();
+        let r_manifest = rogue_dir.join("plugin.toml");
+        let r_toml = std::fs::read_to_string(&r_manifest)
+            .unwrap()
+            .replace("inject = []", "inject = []\nprovide = [\"custom.bus\"]");
+        std::fs::write(&r_manifest, r_toml).unwrap();
+        assert!(matches!(
+            mgr.mount_or_reload(&rogue_dir).await,
+            Err(PluginError::PrivilegedServiceViolation { ref service, .. }) if service == "custom.bus"
+        ));
+
+        mgr.dispose_all().await;
+        root.dispose().await;
+    }
+
+    #[tokio::test]
+    async fn m1_static_assets_runtime_and_binary_safe_snapshots() {
+        let tmp = tempdir().unwrap();
+        let ui_dir = tmp.path().join("ui-coding-agent");
+        let dist_dir = ui_dir.join("dist");
+        std::fs::create_dir_all(&dist_dir).unwrap();
+
+        std::fs::write(
+            ui_dir.join("plugin.toml"),
+            r#"[plugin]
+id = "ui-coding-agent"
+version = "0.1.0"
+description = "Static coding agent webapp bundle"
+
+[runtime]
+kind = "static-assets"
+assets_dir = "./dist"
+
+[capabilities]
+allow = ["ui.view"]
+"#,
+        )
+        .unwrap();
+        std::fs::write(dist_dir.join("index.html"), "<h1>BridleOS</h1>").unwrap();
+        let bin_bytes: Vec<u8> = vec![0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0xFF, 0x00];
+        std::fs::write(dist_dir.join("icon.bin"), &bin_bytes).unwrap();
+
+        // Snapshot + restore preserves binary bytes verbatim.
+        let (bundled, _hash) = bundle_plugin_dir(&ui_dir).unwrap();
+        let restored_dir = tmp.path().join("restored");
+        restore_plugin_files(&restored_dir, &bundled).unwrap();
+        assert_eq!(
+            std::fs::read(restored_dir.join("dist/icon.bin")).unwrap(),
+            bin_bytes
+        );
+
+        // Mounting static-assets plugin succeeds and exposes its assets_dir.
+        let root = Context::root();
+        let store = Arc::new(ProjectStore::open_in_memory().await.unwrap());
+        let mgr = PluginManager::new(root.clone(), store);
+
+        assert!(matches!(
+            mgr.mount_or_reload(&ui_dir).await.unwrap(),
+            ReloadOutcome::Active { .. }
+        ));
+        assert_eq!(mgr.assets_dir_for("ui-coding-agent").await, Some(dist_dir));
+
         mgr.dispose_all().await;
         root.dispose().await;
     }

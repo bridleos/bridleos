@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
-use bridle_core::{Capability, Context};
+use bridle_core::{Capability, Context, PluginRole};
 use bridle_intel::{
     Embedder, HybridClassifier, LocalHashEmbedder, ModelRouter, NeedlePredictor,
     compact_recent_turns,
@@ -113,7 +113,9 @@ impl Daemon {
             "plugin.inspect" => self.handle_plugin_inspect(params).await,
             "plugin.mutate" => self.handle_plugin_mutate(params).await,
             "plugin.contract" => Ok(plugin_contract()),
+            "command.list" => self.handle_command_list(params).await,
             "command.run" => self.handle_command_run(params).await,
+            "service.list" => self.handle_service_list(params).await,
             "memory.compact" => self.handle_memory_compact(params).await,
             "memory.search" => self.handle_memory_search(params).await,
             "intel.route" => self.handle_intel_route(params).await,
@@ -201,7 +203,8 @@ impl Daemon {
             } else {
                 path.join(&pref.source)
             };
-            match manager.mount_or_reload(&plugin_dir).await {
+            let role_override = (pref.role == PluginRole::Host).then_some(PluginRole::Host);
+            match manager.mount_or_reload_with_role(&plugin_dir, role_override).await {
                 Ok(ReloadOutcome::Active {
                     plugin_id,
                     version,
@@ -324,6 +327,26 @@ impl Daemon {
             .await
             .map_err(|e| (-32000, e.to_string()))?;
         Ok(outcome_to_json(outcome))
+    }
+
+    async fn handle_command_list(&self, params: Value) -> Result<Value, (i64, String)> {
+        let path = canonical_project_path(&params)?;
+        let projects = self.projects.read().await;
+        let proj = projects
+            .get(&path)
+            .ok_or_else(|| (-32004, format!("project not mounted: {}", path.display())))?;
+        let commands = proj.plugins.list_commands().await;
+        Ok(json!({ "commands": commands }))
+    }
+
+    async fn handle_service_list(&self, params: Value) -> Result<Value, (i64, String)> {
+        let path = canonical_project_path(&params)?;
+        let projects = self.projects.read().await;
+        let proj = projects
+            .get(&path)
+            .ok_or_else(|| (-32004, format!("project not mounted: {}", path.display())))?;
+        let services = proj.plugins.list_services().await;
+        Ok(json!({ "services": services }))
     }
 
     async fn handle_command_run(&self, params: Value) -> Result<Value, (i64, String)> {

@@ -2,7 +2,10 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use bridle_core::{Capability, Context, Event, PolicyDecision, PolicyGate};
+use bridle_core::{
+    Capability, ConsequenceTier, Context, Event, FiberId, PluginRole, PolicyDecision, PolicyGate,
+    is_privileged_host_service,
+};
 use bridle_store::ProjectStore;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -11,15 +14,19 @@ use tracing::{info, warn};
 
 use crate::author::{ValidationReport, validate_plugin_dir};
 use crate::error::{PluginError, Result};
-use crate::manifest::{PluginManifest, RuntimeKind, bundle_plugin_dir, restore_plugin_files};
+use crate::manifest::{
+    CommandSpec, PluginManifest, RuntimeKind, bundle_plugin_dir, restore_plugin_files,
+};
 use crate::mcp::McpStdioRuntime;
-use crate::runtime::{PluginInstance, PluginRuntime, StdioRpcRuntime};
+use crate::runtime::{PluginInstance, PluginRuntime, StaticAssetsRuntime, StdioRpcRuntime};
+use crate::schema::validate_json_schema;
 
-/// Default multi-runtime dispatcher supporting both native `rpc-stdio` and `mcp-stdio` plugins.
+/// Default multi-runtime dispatcher supporting `rpc-stdio`, `mcp-stdio`, and `static-assets` plugins.
 #[derive(Default)]
 pub struct CompositeRuntime {
     rpc: StdioRpcRuntime,
     mcp: McpStdioRuntime,
+    static_assets: StaticAssetsRuntime,
 }
 
 #[async_trait::async_trait]
@@ -32,9 +39,30 @@ impl PluginRuntime for CompositeRuntime {
         match manifest.runtime.kind {
             RuntimeKind::RpcStdio => self.rpc.spawn(manifest, plugin_dir).await,
             RuntimeKind::McpStdio => self.mcp.spawn(manifest, plugin_dir).await,
+            RuntimeKind::StaticAssets => self.static_assets.spawn(manifest, plugin_dir).await,
             RuntimeKind::Wasm => Err(PluginError::UnsupportedRuntime("wasm (planned)".into())),
         }
     }
+}
+
+/// Entry in the typed command/tool catalog exposed by active plugins.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CommandCatalogEntry {
+    pub plugin_id: String,
+    pub name: String,
+    pub description: String,
+    pub input_schema: Option<Value>,
+    pub output_schema: Option<Value>,
+    pub required_capabilities: Vec<Capability>,
+}
+
+/// Entry in the active service provider registry for a project.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServiceCatalogEntry {
+    pub service: String,
+    pub plugin_id: String,
+    pub role: PluginRole,
+    pub privileged: bool,
 }
 
 /// Full inspection snapshot of a mounted plugin for agent or user authoring.
@@ -86,9 +114,23 @@ pub enum ReloadOutcome {
 
 struct ActivePlugin {
     manifest: PluginManifest,
+    role: PluginRole,
     dir: PathBuf,
     fiber: Context,
     instance: Arc<Box<dyn PluginInstance>>,
+}
+
+#[derive(Debug, Clone)]
+struct ProvidedServiceRecord {
+    plugin_id: String,
+    role: PluginRole,
+    fiber_id: FiberId,
+}
+
+#[derive(Debug, Clone)]
+struct PendingEntry {
+    dir: PathBuf,
+    role_override: Option<PluginRole>,
 }
 
 /// Manages mounted plugins for a project with blue/green hot-reload,
@@ -98,8 +140,10 @@ pub struct PluginManager {
     store: Arc<ProjectStore>,
     runtime: Arc<dyn PluginRuntime>,
     active: RwLock<HashMap<String, ActivePlugin>>,
+    /// Services provided by active plugins in this project context.
+    provided_services: Arc<RwLock<HashMap<String, ProvidedServiceRecord>>>,
     /// Tracks directories of plugins held in PendingApproval so `approve()` can mount them.
-    pending_dirs: RwLock<HashMap<String, PathBuf>>,
+    pending_dirs: RwLock<HashMap<String, PendingEntry>>,
 }
 
 impl PluginManager {
@@ -117,27 +161,70 @@ impl PluginManager {
             store,
             runtime,
             active: RwLock::new(HashMap::new()),
+            provided_services: Arc::new(RwLock::new(HashMap::new())),
             pending_dirs: RwLock::new(HashMap::new()),
         }
     }
 
     /// Mount (or blue/green hot-reload) a plugin from its directory on disk.
     pub async fn mount_or_reload(&self, plugin_dir: impl AsRef<Path>) -> Result<ReloadOutcome> {
+        self.mount_or_reload_with_role(plugin_dir, None).await
+    }
+
+    /// Mount (or blue/green hot-reload) a plugin with an optional `PluginRole` override
+    /// (typically supplied by `bridle.toml` `role = "host"`).
+    pub async fn mount_or_reload_with_role(
+        &self,
+        plugin_dir: impl AsRef<Path>,
+        role_override: Option<PluginRole>,
+    ) -> Result<ReloadOutcome> {
         let dir = plugin_dir.as_ref().to_path_buf();
         let (manifest, raw_toml) = PluginManifest::load_from_dir(&dir)?;
         let plugin_id = manifest.plugin.id.clone();
+        let effective_role = manifest.effective_role(role_override);
 
-        // 1. Check required `inject` services.
-        for dep in &manifest.runtime.inject {
-            if !self.project_ctx.has_service(dep) {
-                return Err(PluginError::Core(bridle_core::KernelError::MissingService(
-                    dep.clone(),
-                )));
+        // 0. Host-service privilege enforcement.
+        {
+            let services = self.provided_services.read().await;
+            for svc in &manifest.runtime.provide {
+                if is_privileged_host_service(svc) && effective_role != PluginRole::Host {
+                    return Err(PluginError::PrivilegedServiceViolation {
+                        service: svc.clone(),
+                        plugin_id: plugin_id.clone(),
+                        reason: "privileged host service requires role = \"host\"".into(),
+                    });
+                }
+                if let Some(existing) = services.get(svc)
+                    && existing.plugin_id != plugin_id
+                    && existing.role == PluginRole::Host
+                    && effective_role != PluginRole::Host
+                {
+                    return Err(PluginError::PrivilegedServiceViolation {
+                        service: svc.clone(),
+                        plugin_id: plugin_id.clone(),
+                        reason: format!(
+                            "project plugin cannot replace host service provided by '{}'",
+                            existing.plugin_id
+                        ),
+                    });
+                }
+            }
+        }
+
+        // 1. Check required `inject` services (kernel context OR active plugin providers).
+        {
+            let services = self.provided_services.read().await;
+            for dep in &manifest.runtime.inject {
+                if !self.project_ctx.has_service(dep) && !services.contains_key(dep) {
+                    return Err(PluginError::Core(bridle_core::KernelError::MissingService(
+                        dep.clone(),
+                    )));
+                }
             }
         }
 
         // 2. Static consequence-tier check against persisted grants.
-        let requested = manifest.capability_set();
+        let requested = manifest.effective_capabilities(role_override);
         let granted = self.store.list_grants(&plugin_id).await?;
         match PolicyGate::evaluate(&requested, &granted) {
             PolicyDecision::AutoApply => {}
@@ -152,10 +239,13 @@ impl PluginManager {
                     .await?;
             }
             PolicyDecision::RequiresApproval { pending } => {
-                self.pending_dirs
-                    .write()
-                    .await
-                    .insert(plugin_id.clone(), dir);
+                self.pending_dirs.write().await.insert(
+                    plugin_id.clone(),
+                    PendingEntry {
+                        dir,
+                        role_override,
+                    },
+                );
                 self.project_ctx.emit(Event::new(
                     "plugin.approval_required",
                     "bridle-plugin",
@@ -191,11 +281,37 @@ impl PluginManager {
 
         // 5. Attach the staged instance to a dedicated child fiber with a LIFO disposer.
         let fiber = self.project_ctx.fork(format!("plugin:{plugin_id}"))?;
+        let fiber_id = fiber.id();
         let instance = Arc::new(staged);
         let cleanup_instance = instance.clone();
         fiber.on_dispose_async(move || async move {
             let _ = cleanup_instance.shutdown().await;
         })?;
+
+        // Register provided services and attach cleanup disposer guarded by fiber_id.
+        if !manifest.runtime.provide.is_empty() {
+            let mut services = self.provided_services.write().await;
+            for svc in &manifest.runtime.provide {
+                services.insert(
+                    svc.clone(),
+                    ProvidedServiceRecord {
+                        plugin_id: plugin_id.clone(),
+                        role: effective_role,
+                        fiber_id,
+                    },
+                );
+            }
+            let cleanup_services = self.provided_services.clone();
+            let provided_names = manifest.runtime.provide.clone();
+            fiber.on_dispose_async(move || async move {
+                let mut guard = cleanup_services.write().await;
+                for svc in provided_names {
+                    if guard.get(&svc).is_some_and(|r| r.fiber_id == fiber_id) {
+                        guard.remove(&svc);
+                    }
+                }
+            })?;
+        }
 
         // 6. Atomic swap + clean teardown of the previous fiber (if any).
         let old = {
@@ -204,6 +320,7 @@ impl PluginManager {
                 plugin_id.clone(),
                 ActivePlugin {
                     manifest: manifest.clone(),
+                    role: effective_role,
                     dir,
                     fiber,
                     instance,
@@ -225,6 +342,8 @@ impl PluginManager {
             json!({
                 "plugin_id": plugin_id,
                 "version": manifest.plugin.version,
+                "role": effective_role,
+                "provide": manifest.runtime.provide,
                 "snapshot_id": snapshot_id,
             }),
         ));
@@ -238,17 +357,21 @@ impl PluginManager {
 
     /// Reload an already-mounted (or pending) plugin from its directory on disk.
     pub async fn reload(&self, plugin_id: &str) -> Result<ReloadOutcome> {
-        let dir = {
+        let (dir, role_override) = {
             let active = self.active.read().await;
             if let Some(p) = active.get(plugin_id) {
-                Some(p.dir.clone())
+                Some((p.dir.clone(), Some(p.role)))
             } else {
-                self.pending_dirs.read().await.get(plugin_id).cloned()
+                self.pending_dirs
+                    .read()
+                    .await
+                    .get(plugin_id)
+                    .map(|e| (e.dir.clone(), e.role_override))
             }
         }
         .ok_or_else(|| PluginError::NotFound(format!("plugin '{plugin_id}'")))?;
 
-        self.mount_or_reload(dir).await
+        self.mount_or_reload_with_role(dir, role_override).await
     }
 
     /// Persist user approval for Tier 2 capabilities and immediately mount/reload the plugin.
@@ -297,16 +420,45 @@ impl PluginManager {
         self.mount_or_reload(dir).await
     }
 
-    /// Execute a command exposed by any currently active plugin.
+    /// Execute a command exposed by any currently active plugin, validating arguments
+    /// against `CommandSpec::input_schema` and verifying `required_capabilities` before dispatch.
     pub async fn call_command(&self, command: &str, args: Value) -> Result<Value> {
-        let instance = {
+        let (plugin_id, spec, instance): (String, CommandSpec, Arc<Box<dyn PluginInstance>>) = {
             let active = self.active.read().await;
             active
                 .values()
-                .find(|p| p.manifest.commands.iter().any(|c| c.name == command))
-                .map(|p| p.instance.clone())
+                .find_map(|p| {
+                    p.manifest
+                        .commands
+                        .iter()
+                        .find(|c| c.name == command)
+                        .map(|c| (p.manifest.plugin.id.clone(), c.clone(), p.instance.clone()))
+                })
+                .ok_or_else(|| PluginError::NotFound(format!("command '{command}'")))?
+        };
+
+        // 1. Validate arguments against declared JSON Schema before invoking plugin.
+        if let Some(schema) = &spec.input_schema
+            && let Err(errors) = validate_json_schema(schema, &args)
+        {
+            return Err(PluginError::InvalidArguments {
+                command: command.to_string(),
+                errors,
+            });
         }
-        .ok_or_else(|| PluginError::NotFound(format!("command '{command}'")))?;
+
+        // 2. Verify any Tier 2 command-level required capabilities are granted.
+        if !spec.required_capabilities.is_empty() {
+            let granted = self.store.list_grants(&plugin_id).await?;
+            for cap in &spec.required_capabilities {
+                if cap.tier() == ConsequenceTier::Tier2ApprovalRequired && !granted.contains(cap) {
+                    return Err(PluginError::MissingCapability {
+                        command: command.to_string(),
+                        capability: cap.clone(),
+                    });
+                }
+            }
+        }
 
         instance.call_command(command, args).await
     }
@@ -319,6 +471,53 @@ impl PluginManager {
             .values()
             .map(|p| (p.manifest.plugin.id.clone(), p.manifest.plugin.version.clone()))
             .collect()
+    }
+
+    /// List all commands exposed by active plugins with their JSON Schemas and required capabilities.
+    pub async fn list_commands(&self) -> Vec<CommandCatalogEntry> {
+        let active = self.active.read().await;
+        let mut out = Vec::new();
+        for p in active.values() {
+            for c in &p.manifest.commands {
+                out.push(CommandCatalogEntry {
+                    plugin_id: p.manifest.plugin.id.clone(),
+                    name: c.name.clone(),
+                    description: c.description.clone(),
+                    input_schema: c.input_schema.clone(),
+                    output_schema: c.output_schema.clone(),
+                    required_capabilities: c.required_capabilities.clone(),
+                });
+            }
+        }
+        out.sort_by(|a, b| a.name.cmp(&b.name));
+        out
+    }
+
+    /// List all services currently provided by active plugins in this project context.
+    pub async fn list_services(&self) -> Vec<ServiceCatalogEntry> {
+        let services = self.provided_services.read().await;
+        let mut out: Vec<ServiceCatalogEntry> = services
+            .iter()
+            .map(|(service, rec)| ServiceCatalogEntry {
+                service: service.clone(),
+                plugin_id: rec.plugin_id.clone(),
+                role: rec.role,
+                privileged: is_privileged_host_service(service),
+            })
+            .collect();
+        out.sort_by(|a, b| a.service.cmp(&b.service));
+        out
+    }
+
+    /// Resolve the on-disk static assets directory for an active `static-assets` plugin.
+    pub async fn assets_dir_for(&self, plugin_id: &str) -> Option<PathBuf> {
+        let active = self.active.read().await;
+        let p = active.get(plugin_id)?;
+        if p.manifest.runtime.kind != RuntimeKind::StaticAssets {
+            return None;
+        }
+        let rel = p.manifest.runtime.assets_dir.as_deref().unwrap_or("./dist");
+        Some(p.dir.join(rel))
     }
 
     /// Inspect an active plugin's files, grants, and latest snapshot (used by agents before mutating).

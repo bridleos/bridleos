@@ -3,6 +3,26 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
+/// Trust role of a plugin in a project context.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PluginRole {
+    /// Standard project/domain plugin (default).
+    #[default]
+    Project,
+    /// Privileged host/policy plugin (e.g. `api.service`, `exec.sandbox`, `policy.budget`).
+    Host,
+}
+
+/// Service names that require a privileged `PluginRole::Host` provider
+/// and Tier 2 `Capability::ServiceProvideHost` approval.
+pub const PRIVILEGED_HOST_SERVICES: &[&str] = &["api.service", "exec.sandbox", "policy.budget"];
+
+/// Returns `true` if `service_name` is a privileged host/policy service.
+pub fn is_privileged_host_service(service_name: &str) -> bool {
+    PRIVILEGED_HOST_SERVICES.contains(&service_name)
+}
+
 /// Consequence tier governing how plugin mounts and mutations are gated.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -29,13 +49,15 @@ pub enum Capability {
     #[serde(rename = "events.subscribe")]
     EventsSubscribe,
 
-    // Tier 1: Sandboxed read-only / local event emission
+    // Tier 1: Sandboxed read-only / local event emission / loopback listener
     #[serde(rename = "fs.read")]
     FsRead,
     #[serde(rename = "store.read")]
     StoreRead,
     #[serde(rename = "events.emit")]
     EventsEmit,
+    #[serde(rename = "net.listen.local")]
+    NetListenLocal,
 
     // Tier 2: High-consequence / side-effecting capabilities
     #[serde(rename = "fs.write")]
@@ -50,6 +72,10 @@ pub enum Capability {
     ProcessSpawn,
     #[serde(rename = "net.outbound")]
     NetOutbound,
+    #[serde(rename = "net.listen.any")]
+    NetListenAny,
+    #[serde(rename = "service.provide.host")]
+    ServiceProvideHost,
 }
 
 impl Capability {
@@ -61,16 +87,19 @@ impl Capability {
             | Capability::CommandRegister
             | Capability::EventsSubscribe => ConsequenceTier::Tier0Auto,
 
-            Capability::FsRead | Capability::StoreRead | Capability::EventsEmit => {
-                ConsequenceTier::Tier1Sandboxed
-            }
+            Capability::FsRead
+            | Capability::StoreRead
+            | Capability::EventsEmit
+            | Capability::NetListenLocal => ConsequenceTier::Tier1Sandboxed,
 
             Capability::FsWrite
             | Capability::FsOutsideProject
             | Capability::StoreWrite
             | Capability::StoreSchema
             | Capability::ProcessSpawn
-            | Capability::NetOutbound => ConsequenceTier::Tier2ApprovalRequired,
+            | Capability::NetOutbound
+            | Capability::NetListenAny
+            | Capability::ServiceProvideHost => ConsequenceTier::Tier2ApprovalRequired,
         }
     }
 }
@@ -85,12 +114,15 @@ impl fmt::Display for Capability {
             Capability::FsRead => "fs.read",
             Capability::StoreRead => "store.read",
             Capability::EventsEmit => "events.emit",
+            Capability::NetListenLocal => "net.listen.local",
             Capability::FsWrite => "fs.write",
             Capability::FsOutsideProject => "fs.outside_project",
             Capability::StoreWrite => "store.write",
             Capability::StoreSchema => "store.schema",
             Capability::ProcessSpawn => "process.spawn",
             Capability::NetOutbound => "net.outbound",
+            Capability::NetListenAny => "net.listen.any",
+            Capability::ServiceProvideHost => "service.provide.host",
         };
         f.write_str(s)
     }
