@@ -726,21 +726,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let resolved_path = resolve_path(&path);
 
             if !standalone {
-                let svcs = call_daemon(&socket, "service.list", json!({ "path": resolved_path }))
-                    .await?;
-                let has_api_service = svcs
-                    .get("services")
-                    .and_then(Value::as_array)
-                    .is_some_and(|arr| {
-                        arr.iter()
-                            .any(|s| s.get("service").and_then(Value::as_str) == Some("api.service"))
-                    });
-                if !has_api_service {
-                    return Err(
-                        "no active 'api.service' host plugin mounted (approve api-http-ws or pass --standalone)"
-                            .into(),
-                    );
+                let mut params = json!({ "path": resolved_path });
+                if let Some(p) = port {
+                    params["bind"] = json!(format!("127.0.0.1:{p}"));
                 }
+                if let Some(ref dir) = ui_dir {
+                    params["ui_dir"] = json!(resolve_path(dir));
+                }
+                let res = call_daemon(&socket, "api.start", params).await?;
+                print_json(&res);
+                if open
+                    && let Some(url) = res.get("url").and_then(Value::as_str)
+                {
+                    let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+                }
+                return Ok(());
             }
 
             let manifest_web = bridle_plugin::ProjectManifest::load_from_dir(&path)

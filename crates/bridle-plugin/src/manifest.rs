@@ -392,11 +392,18 @@ impl PluginManifest {
             .any(|s| is_privileged_host_service(s))
     }
 
-    /// Full capability set enforced by `PolicyGate`, automatically including
-    /// `Capability::ServiceProvideHost` for host plugins or privileged service providers,
-    /// plus any per-command `required_capabilities`.
+    /// Full capability set enforced by `PolicyGate`, automatically including:
+    /// - `Capability::ProcessSpawn` for unsandboxed stdio runtimes (`rpc-stdio`, `mcp-stdio`),
+    /// - `Capability::ServiceProvideHost` for host plugins or privileged service providers,
+    /// - any per-command `required_capabilities`.
     pub fn effective_capabilities(&self, role_override: Option<PluginRole>) -> CapabilitySet {
         let mut caps = self.capability_set();
+        if matches!(
+            self.runtime.kind,
+            RuntimeKind::RpcStdio | RuntimeKind::McpStdio
+        ) {
+            caps.insert(Capability::ProcessSpawn);
+        }
         if self.effective_role(role_override) == PluginRole::Host
             || self.provides_privileged_service()
         {

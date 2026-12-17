@@ -15,6 +15,7 @@ use bridle_plugin::{
 };
 use bridle_rpc::{RpcRequest, RpcResponse};
 use bridle_store::{GlobalStore, ProjectStore};
+use bridle_surface::{SurfaceConfig, SurfaceHandle, start_surface};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
@@ -96,22 +97,25 @@ impl EventLog {
 
 struct MountedProject {
     name: String,
+    manifest: ProjectManifest,
     project_ctx: Context,
     store: Arc<ProjectStore>,
     plugins: PluginManager,
     supervisor: ProcessSupervisor,
+    api_surface: RwLock<Option<SurfaceHandle>>,
 }
 
 /// Core state owned by `bridled`.
 pub struct Daemon {
     root_ctx: Context,
-    global_store: GlobalStore,
+    global_store: Arc<GlobalStore>,
     embedder: LocalHashEmbedder,
     router: ModelRouter,
     needle: NeedlePredictor,
     started_at: Instant,
     projects: RwLock<HashMap<PathBuf, MountedProject>>,
     event_log: Arc<EventLog>,
+    socket_path: RwLock<Option<PathBuf>>,
     shutdown_tx: watch::Sender<bool>,
 }
 
@@ -126,9 +130,11 @@ impl Daemon {
     }
 
     pub async fn new(global_db_path: impl AsRef<Path>) -> Result<Arc<Self>, String> {
-        let global_store = GlobalStore::open(global_db_path)
-            .await
-            .map_err(|e| e.to_string())?;
+        let global_store = Arc::new(
+            GlobalStore::open(global_db_path)
+                .await
+                .map_err(|e| e.to_string())?,
+        );
         let (shutdown_tx, _) = watch::channel(false);
         let root_ctx = Context::root();
         let event_log = EventLog::new();
@@ -142,14 +148,17 @@ impl Daemon {
             started_at: Instant::now(),
             projects: RwLock::new(HashMap::new()),
             event_log,
+            socket_path: RwLock::new(None),
             shutdown_tx,
         }))
     }
 
     pub async fn new_in_memory() -> Result<Arc<Self>, String> {
-        let global_store = GlobalStore::open_in_memory()
-            .await
-            .map_err(|e| e.to_string())?;
+        let global_store = Arc::new(
+            GlobalStore::open_in_memory()
+                .await
+                .map_err(|e| e.to_string())?,
+        );
         let (shutdown_tx, _) = watch::channel(false);
         let root_ctx = Context::root();
         let event_log = EventLog::new();
@@ -163,6 +172,7 @@ impl Daemon {
             started_at: Instant::now(),
             projects: RwLock::new(HashMap::new()),
             event_log,
+            socket_path: RwLock::new(None),
             shutdown_tx,
         }))
     }
@@ -177,6 +187,9 @@ impl Daemon {
             guard.drain().map(|(_, v)| v).collect()
         };
         for p in projects {
+            if let Some(surf) = p.api_surface.write().await.take() {
+                surf.shutdown();
+            }
             p.supervisor.stop_all().await;
             p.plugins.dispose_all().await;
             p.project_ctx.dispose().await;
@@ -214,6 +227,9 @@ impl Daemon {
             "service.list" => self.handle_service_list(params).await,
             "events.list" => self.handle_events_list(params).await,
             "events.emit" => self.handle_events_emit(params).await,
+            "api.start" => self.handle_api_start(params).await,
+            "api.stop" => self.handle_api_stop(params).await,
+            "api.info" => self.handle_api_info(params).await,
             "memory.compact" => self.handle_memory_compact(params).await,
             "memory.search" => self.handle_memory_search(params).await,
             "intel.route" => self.handle_intel_route(params).await,
@@ -261,6 +277,9 @@ impl Daemon {
 
         // Unmount previous instance if already mounted at this path.
         if let Some(prev) = self.projects.write().await.remove(&path) {
+            if let Some(surf) = prev.api_surface.write().await.take() {
+                surf.shutdown();
+            }
             prev.plugins.dispose_all().await;
             prev.project_ctx.dispose().await;
         }
@@ -284,7 +303,12 @@ impl Daemon {
             .root_ctx
             .fork(format!("project:{project_name}"))
             .map_err(|e| (-32000, e.to_string()))?;
-        let manager = PluginManager::new(project_ctx.clone(), store.clone());
+        let manager = PluginManager::new(
+            project_ctx.clone(),
+            store.clone(),
+            self.global_store.clone(),
+            path.display().to_string(),
+        );
         let supervisor = ProcessSupervisor::new(project_ctx.clone());
 
         let lockfile_path = path.join(bridle_plugin::LOCKFILE_NAME);
@@ -411,10 +435,12 @@ impl Daemon {
             path.clone(),
             MountedProject {
                 name: project_name.clone(),
+                manifest,
                 project_ctx,
                 store,
                 plugins: manager,
                 supervisor,
+                api_surface: RwLock::new(None),
             },
         );
 
@@ -432,6 +458,9 @@ impl Daemon {
         let removed = self.projects.write().await.remove(&path);
         match removed {
             Some(proj) => {
+                if let Some(surf) = proj.api_surface.write().await.take() {
+                    surf.shutdown();
+                }
                 proj.supervisor.stop_all().await;
                 proj.plugins.dispose_all().await;
                 proj.project_ctx.dispose().await;
@@ -507,7 +536,109 @@ impl Daemon {
             .rollback(plugin_id)
             .await
             .map_err(|e| (-32000, e.to_string()))?;
+        sync_lockfile_entry(&path, plugin_id);
         Ok(outcome_to_json(outcome))
+    }
+
+    async fn handle_api_start(&self, params: Value) -> Result<Value, (i64, String)> {
+        let path = canonical_project_path(&params)?;
+        let socket_path = self
+            .socket_path
+            .read()
+            .await
+            .clone()
+            .ok_or_else(|| (-32000, "daemon is not serving a Unix socket".to_string()))?;
+        let projects = self.projects.read().await;
+        let proj = projects
+            .get(&path)
+            .ok_or_else(|| (-32004, format!("project not mounted: {}", path.display())))?;
+
+        // Fail-closed: require an active approved `api.service` host plugin.
+        let has_api_service = proj
+            .plugins
+            .list_services()
+            .await
+            .iter()
+            .any(|s| s.service == "api.service");
+        if !has_api_service {
+            return Err((
+                -32000,
+                "cannot start api.service: no active approved 'api.service' host plugin".into(),
+            ));
+        }
+
+        let web_cfg = proj.manifest.surface.web.as_ref();
+        let bind_addr = params
+            .get("bind")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned)
+            .or_else(|| web_cfg.map(|w| w.bind.clone()))
+            .unwrap_or_else(|| "127.0.0.1:0".into());
+
+        let ui_dir = if let Some(explicit) = params.get("ui_dir").and_then(Value::as_str) {
+            Some(PathBuf::from(explicit))
+        } else if let Some(ui_plugin) = web_cfg.and_then(|w| w.ui_plugin.as_deref()) {
+            proj.plugins.assets_dir_for(ui_plugin).await
+        } else {
+            None
+        };
+
+        // Shut down previous gateway if running.
+        if let Some(prev) = proj.api_surface.write().await.take() {
+            prev.shutdown();
+        }
+
+        let handle = start_surface(SurfaceConfig {
+            socket_path,
+            project_path: path.clone(),
+            ui_dir,
+            bind_addr,
+            allow_non_loopback: false,
+            auth_token: None,
+        })
+        .await
+        .map_err(|e| (-32000, format!("failed to start api.service: {e}")))?;
+
+        let resp = json!({
+            "running": true,
+            "addr": handle.addr.to_string(),
+            "url": handle.url,
+            "token": handle.token,
+        });
+        *proj.api_surface.write().await = Some(handle);
+        Ok(resp)
+    }
+
+    async fn handle_api_stop(&self, params: Value) -> Result<Value, (i64, String)> {
+        let path = canonical_project_path(&params)?;
+        let projects = self.projects.read().await;
+        let proj = projects
+            .get(&path)
+            .ok_or_else(|| (-32004, format!("project not mounted: {}", path.display())))?;
+        let stopped = if let Some(surf) = proj.api_surface.write().await.take() {
+            surf.shutdown();
+            true
+        } else {
+            false
+        };
+        Ok(json!({ "stopped": stopped }))
+    }
+
+    async fn handle_api_info(&self, params: Value) -> Result<Value, (i64, String)> {
+        let path = canonical_project_path(&params)?;
+        let projects = self.projects.read().await;
+        let proj = projects
+            .get(&path)
+            .ok_or_else(|| (-32004, format!("project not mounted: {}", path.display())))?;
+        let guard = proj.api_surface.read().await;
+        match guard.as_ref() {
+            Some(h) => Ok(json!({
+                "running": true,
+                "addr": h.addr.to_string(),
+                "url": h.url,
+            })),
+            None => Ok(json!({ "running": false })),
+        }
     }
 
     async fn handle_plugin_assets_dir(&self, params: Value) -> Result<Value, (i64, String)> {
@@ -681,6 +812,7 @@ impl Daemon {
             .mutate(plugin_id, files)
             .await
             .map_err(|e| (-32000, e.to_string()))?;
+        sync_lockfile_entry(&path, plugin_id);
         Ok(serde_json::to_value(outcome).unwrap_or(Value::Null))
     }
 
@@ -1001,9 +1133,35 @@ fn outcome_to_json(outcome: ReloadOutcome) -> Value {
     }
 }
 
+/// Keep `bridle.lock` in sync when a user explicitly mutates or rolls back a plugin.
+fn sync_lockfile_entry(project_path: &Path, plugin_id: &str) {
+    let lock_path = project_path.join(bridle_plugin::LOCKFILE_NAME);
+    if !lock_path.is_file() {
+        return;
+    }
+    let plugin_dir = project_path
+        .join(bridle_plugin::PLUGINS_DIR_NAME)
+        .join(plugin_id);
+    if let (Ok(mut lf), Ok((pm, _)), Ok((_, hash))) = (
+        Lockfile::load(&lock_path),
+        PluginManifest::load_from_dir(&plugin_dir),
+        bundle_plugin_dir(&plugin_dir),
+    ) && let Some(existing) = lf.get(plugin_id).cloned()
+    {
+        lf.upsert(bridle_plugin::LockedPlugin {
+            id: plugin_id.to_string(),
+            source: existing.source,
+            version: pm.plugin.version,
+            sha256: hash,
+        });
+        let _ = lf.save(&lock_path);
+    }
+}
+
 /// Bind a Unix domain socket and serve JSON-RPC 2.0 requests until shutdown.
 pub async fn serve(daemon: Arc<Daemon>, socket_path: impl AsRef<Path>) -> std::io::Result<()> {
     let sock = socket_path.as_ref();
+    *daemon.socket_path.write().await = Some(sock.to_path_buf());
     if let Some(parent) = sock.parent() {
         std::fs::create_dir_all(parent)?;
     }

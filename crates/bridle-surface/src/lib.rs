@@ -237,14 +237,45 @@ pub async fn serve_surface_with_ui(
     Ok(())
 }
 
+async fn read_bounded_line<R: AsyncBufReadExt + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> std::io::Result<Option<String>> {
+    let mut buf = Vec::new();
+    let mut limited = reader.take((max_bytes + 1) as u64);
+    let n = tokio::time::timeout(Duration::from_secs(10), limited.read_until(b'\n', &mut buf))
+        .await
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "header read timed out"))??;
+    if n == 0 {
+        return Ok(None);
+    }
+    if buf.len() > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "header line exceeds limit",
+        ));
+    }
+    Ok(Some(String::from_utf8_lossy(&buf).into_owned()))
+}
+
 async fn handle_http(mut stream: TcpStream, state: Arc<GatewayState>) -> std::io::Result<()> {
     let (reader_half, mut writer_half) = stream.split();
     let mut reader = BufReader::new(reader_half);
 
-    let mut request_line = String::new();
-    if reader.read_line(&mut request_line).await? == 0 {
-        return Ok(());
-    }
+    let request_line = match read_bounded_line(&mut reader, MAX_HEADER_BYTES).await {
+        Ok(Some(line)) => line,
+        Ok(None) => return Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+            return write_response(
+                &mut writer_half,
+                "431 Request Header Fields Too Large",
+                "application/json",
+                br#"{"error":"request line too large"}"#,
+            )
+            .await;
+        }
+        Err(e) => return Err(e),
+    };
     let mut total_header_bytes = request_line.len();
     let mut parts = request_line.split_whitespace();
     let method = parts.next().unwrap_or("GET");
@@ -253,21 +284,22 @@ async fn handle_http(mut stream: TcpStream, state: Arc<GatewayState>) -> std::io
     let mut content_len = 0usize;
     let mut headers: HashMap<String, String> = HashMap::new();
     loop {
-        let mut header = String::new();
-        let n = reader.read_line(&mut header).await?;
-        if n == 0 {
-            break;
-        }
-        total_header_bytes += n;
-        if total_header_bytes > MAX_HEADER_BYTES {
-            return write_response(
-                &mut writer_half,
-                "431 Request Header Fields Too Large",
-                "application/json",
-                br#"{"error":"request headers too large"}"#,
-            )
-            .await;
-        }
+        let remaining = MAX_HEADER_BYTES.saturating_sub(total_header_bytes);
+        let header = match read_bounded_line(&mut reader, remaining).await {
+            Ok(Some(h)) => h,
+            Ok(None) => break,
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                return write_response(
+                    &mut writer_half,
+                    "431 Request Header Fields Too Large",
+                    "application/json",
+                    br#"{"error":"request headers too large"}"#,
+                )
+                .await;
+            }
+            Err(e) => return Err(e),
+        };
+        total_header_bytes += header.len();
         let trimmed = header.trim();
         if trimmed.is_empty() {
             break;
@@ -419,11 +451,19 @@ async fn handle_rpc_proxy(
 
     // Unconditionally pin `path` / `project_path` to the gateway's own project so a UI
     // bundle can never read or invoke commands against another mounted project.
+    // Reject non-object `params` (e.g. `[]`) so pinning can never be bypassed.
     let mut rpc_params = payload.get("params").cloned().unwrap_or_else(|| json!({}));
-    if let Some(map) = rpc_params.as_object_mut() {
-        map.insert("path".into(), json!(state.project_path));
-        map.insert("project_path".into(), json!(state.project_path));
-    }
+    let Some(map) = rpc_params.as_object_mut() else {
+        return write_response(
+            writer,
+            "400 Bad Request",
+            "application/json",
+            br#"{"ok":false,"error":"'params' must be a JSON object"}"#,
+        )
+        .await;
+    };
+    map.insert("path".into(), json!(state.project_path));
+    map.insert("project_path".into(), json!(state.project_path));
 
     match call_daemon(&state.socket_path, rpc_method, rpc_params).await {
         Ok(v) => {

@@ -40,11 +40,29 @@ mod tests {
     use std::sync::Arc;
 
     use bridle_core::{Capability, CapabilitySet, Context};
-    use bridle_store::ProjectStore;
+    use bridle_store::{GlobalStore, ProjectStore};
     use serde_json::json;
     use tempfile::tempdir;
 
     use super::*;
+
+    async fn test_manager(root: &Context) -> PluginManager {
+        let store = Arc::new(ProjectStore::open_in_memory().await.unwrap());
+        let global = Arc::new(GlobalStore::open_in_memory().await.unwrap());
+        PluginManager::new(root.clone(), store, global, "/test/project")
+    }
+
+    async fn mount_and_approve_stdio(mgr: &PluginManager, dir: &std::path::Path, plugin_id: &str) -> ReloadOutcome {
+        let first = mgr.mount_or_reload(dir).await.unwrap();
+        assert!(matches!(
+            first,
+            ReloadOutcome::PendingApproval { ref pending, .. }
+                if pending.contains(&Capability::ProcessSpawn)
+        ));
+        mgr.approve(plugin_id, &[Capability::ProcessSpawn], "user")
+            .await
+            .unwrap()
+    }
 
     #[tokio::test]
     async fn scaffold_mount_hot_reload_protect_approve_and_rollback() {
@@ -60,18 +78,17 @@ mod tests {
         )
         .unwrap();
 
-        // 2. Validate it dry-run before mounting.
-        let report = validate_plugin_dir(&plugin_dir, &CapabilitySet::new()).await;
+        // 2. Validate it dry-run before mounting (unsandboxed stdio requires ProcessSpawn approval).
+        let report = validate_plugin_dir(&plugin_dir, &CapabilitySet::from([Capability::ProcessSpawn])).await;
         assert!(report.valid, "validation failed: {:?}", report.error);
         assert!(report.ping_ok);
         assert!(report.requires_approval.is_empty());
 
-        // 3. Mount into a live PluginManager backed by libSQL.
+        // 3. Mount into a live PluginManager backed by libSQL + out-of-repo GlobalStore.
         let root = Context::root();
-        let store = Arc::new(ProjectStore::open_in_memory().await.unwrap());
-        let mgr = PluginManager::new(root.clone(), store.clone());
+        let mgr = test_manager(&root).await;
 
-        let mounted = mgr.mount_or_reload(&plugin_dir).await.unwrap();
+        let mounted = mount_and_approve_stdio(&mgr, &plugin_dir, "song-to-html").await;
         assert!(matches!(
             mounted,
             ReloadOutcome::Active { ref version, .. } if version == "0.1.0"
@@ -83,7 +100,7 @@ mod tests {
             .unwrap();
         assert_eq!(out_v1["version"], "0.1.0");
 
-        // 4. Mutate plugin (Tier 0 tweak -> v0.2.0) and blue/green hot-reload.
+        // 4. Mutate plugin (v0.2.0 -> new hash requires fresh approval for unsandboxed stdio).
         let toml_v2 = std::fs::read_to_string(plugin_dir.join("plugin.toml"))
             .unwrap()
             .replace("0.1.0", "0.2.0");
@@ -93,7 +110,12 @@ mod tests {
         std::fs::write(plugin_dir.join("plugin.toml"), &toml_v2).unwrap();
         std::fs::write(plugin_dir.join("main.py"), &py_v2).unwrap();
 
-        let reloaded = mgr.reload("song-to-html").await.unwrap();
+        let pending_v2 = mgr.reload("song-to-html").await.unwrap();
+        assert!(matches!(pending_v2, ReloadOutcome::PendingApproval { .. }));
+        let reloaded = mgr
+            .approve("song-to-html", &[Capability::ProcessSpawn], "user")
+            .await
+            .unwrap();
         assert!(matches!(
             reloaded,
             ReloadOutcome::Active { ref version, .. } if version == "0.2.0"
@@ -105,9 +127,13 @@ mod tests {
             .unwrap();
         assert_eq!(out_v2["version"], "0.2.0");
 
-        // 5. Introduce a syntax error -> blue/green staging fails, v0.2.0 stays live!
+        // 5. Introduce a syntax error -> approving broken code fails staging, v0.2.0 stays live!
         std::fs::write(plugin_dir.join("main.py"), "this is broken python (((").unwrap();
-        assert!(mgr.reload("song-to-html").await.is_err());
+        assert!(
+            mgr.approve("song-to-html", &[Capability::ProcessSpawn], "user")
+                .await
+                .is_err()
+        );
 
         let still_v2 = mgr
             .call_command("song.render", json!({"title": "Still Alive"}))
@@ -124,24 +150,29 @@ mod tests {
         std::fs::write(plugin_dir.join("plugin.toml"), &toml_tier2).unwrap();
 
         let gated = mgr.reload("song-to-html").await.unwrap();
-        assert_eq!(
+        assert!(matches!(
             gated,
-            ReloadOutcome::PendingApproval {
-                plugin_id: "song-to-html".into(),
-                pending: vec![Capability::FsWrite],
-            }
-        );
+            ReloadOutcome::PendingApproval { ref pending, .. }
+                if pending.contains(&Capability::FsWrite)
+        ));
 
-        // 7. Approve Tier 2 capability -> mounts cleanly.
+        // 7. Approve Tier 2 capabilities -> mounts cleanly.
         let approved = mgr
-            .approve("song-to-html", &[Capability::FsWrite], "user")
+            .approve(
+                "song-to-html",
+                &[Capability::FsWrite, Capability::ProcessSpawn],
+                "user",
+            )
             .await
             .unwrap();
         assert!(matches!(approved, ReloadOutcome::Active { .. }));
 
-        // 8. Rollback restores the previous snapshot cleanly.
+        // 8. Rollback restores the previous snapshot cleanly (held for hash trust, then approved).
         let rolled = mgr.rollback("song-to-html").await.unwrap();
-        assert!(matches!(rolled, ReloadOutcome::Active { .. }));
+        assert!(matches!(
+            rolled,
+            ReloadOutcome::Active { .. } | ReloadOutcome::PendingApproval { .. }
+        ));
 
         // 9. Clean teardown.
         mgr.dispose_all().await;
@@ -176,11 +207,10 @@ minimum = 1
         std::fs::write(&manifest_path, toml).unwrap();
 
         let root = Context::root();
-        let store = Arc::new(ProjectStore::open_in_memory().await.unwrap());
-        let mgr = PluginManager::new(root.clone(), store);
+        let mgr = test_manager(&root).await;
 
         assert!(matches!(
-            mgr.mount_or_reload(&plugin_dir).await.unwrap(),
+            mount_and_approve_stdio(&mgr, &plugin_dir, "typed-tool").await,
             ReloadOutcome::Active { .. }
         ));
 
@@ -219,8 +249,7 @@ minimum = 1
         std::fs::write(&manifest_path, &project_priv_toml).unwrap();
 
         let root = Context::root();
-        let store = Arc::new(ProjectStore::open_in_memory().await.unwrap());
-        let mgr = PluginManager::new(root.clone(), store);
+        let mgr = test_manager(&root).await;
 
         let denied = mgr.mount_or_reload(&api_dir).await;
         assert!(matches!(
@@ -228,7 +257,7 @@ minimum = 1
             Err(PluginError::PrivilegedServiceViolation { ref service, .. }) if service == "api.service"
         ));
 
-        // 2. With role = "host", it is held in PendingApproval for `service.provide.host`.
+        // 2. With role = "host", it is held in PendingApproval for `process.spawn` + `service.provide.host`.
         let host_toml = project_priv_toml.replace(
             "id = \"api-http-ws\"",
             "id = \"api-http-ws\"\nrole = \"host\"",
@@ -236,17 +265,20 @@ minimum = 1
         std::fs::write(&manifest_path, &host_toml).unwrap();
 
         let pending = mgr.mount_or_reload(&api_dir).await.unwrap();
-        assert_eq!(
+        assert!(matches!(
             pending,
-            ReloadOutcome::PendingApproval {
-                plugin_id: "api-http-ws".into(),
-                pending: vec![Capability::ServiceProvideHost],
-            }
-        );
+            ReloadOutcome::PendingApproval { ref pending, .. }
+                if pending.contains(&Capability::ServiceProvideHost)
+                    && pending.contains(&Capability::ProcessSpawn)
+        ));
 
-        // 3. Approving `service.provide.host` activates it and registers `api.service`.
+        // 3. Approving activates it and registers `api.service`.
         let active = mgr
-            .approve("api-http-ws", &[Capability::ServiceProvideHost], "user")
+            .approve(
+                "api-http-ws",
+                &[Capability::ProcessSpawn, Capability::ServiceProvideHost],
+                "user",
+            )
             .await
             .unwrap();
         assert!(matches!(active, ReloadOutcome::Active { .. }));
@@ -256,7 +288,7 @@ minimum = 1
         assert_eq!(services[0].service, "api.service");
         assert!(services[0].privileged);
 
-        // 4. A downstream plugin with `inject = ["api.service"]` now mounts cleanly.
+        // 4. A downstream plugin with `inject = ["api.service"]` now mounts cleanly once approved.
         let consumer_dir = tmp.path().join("consumer");
         scaffold_python_plugin(&consumer_dir, "consumer", "Consumer", "consumer.ping").unwrap();
         let c_manifest = consumer_dir.join("plugin.toml");
@@ -266,7 +298,7 @@ minimum = 1
         std::fs::write(&c_manifest, c_toml).unwrap();
 
         assert!(matches!(
-            mgr.mount_or_reload(&consumer_dir).await.unwrap(),
+            mount_and_approve_stdio(&mgr, &consumer_dir, "consumer").await,
             ReloadOutcome::Active { .. }
         ));
 
@@ -281,9 +313,13 @@ minimum = 1
         std::fs::write(&hc_manifest, hc_toml).unwrap();
         let _ = mgr.mount_or_reload(&host_custom_dir).await.unwrap();
         assert!(matches!(
-            mgr.approve("host-custom", &[Capability::ServiceProvideHost], "user")
-                .await
-                .unwrap(),
+            mgr.approve(
+                "host-custom",
+                &[Capability::ProcessSpawn, Capability::ServiceProvideHost],
+                "user"
+            )
+            .await
+            .unwrap(),
             ReloadOutcome::Active { .. }
         ));
 
@@ -339,10 +375,9 @@ allow = ["ui.view"]
             bin_bytes
         );
 
-        // Mounting static-assets plugin succeeds and exposes its assets_dir.
+        // Mounting static-assets plugin auto-applies (no code execution) and exposes its assets_dir.
         let root = Context::root();
-        let store = Arc::new(ProjectStore::open_in_memory().await.unwrap());
-        let mgr = PluginManager::new(root.clone(), store);
+        let mgr = test_manager(&root).await;
 
         assert!(matches!(
             mgr.mount_or_reload(&ui_dir).await.unwrap(),
@@ -469,6 +504,35 @@ source = "{}"
                 Err(PluginError::PathEscape(_))
             ));
         }
+        // 5. Symlinked `bridle_plugins` directory is rejected before any deletion.
+        #[cfg(unix)]
+        {
+            let victim = tmp.path().join("victim");
+            std::fs::create_dir_all(&victim).unwrap();
+            std::fs::write(victim.join("keep.txt"), "safe").unwrap();
+
+            let evil_cwd = tmp.path().join("evil-repo");
+            std::fs::create_dir_all(&evil_cwd).unwrap();
+            std::os::unix::fs::symlink(tmp.path(), evil_cwd.join("bridle_plugins")).unwrap();
+            let src = tmp.path().join("src-valid");
+            scaffold_python_plugin(&src, "victim", "Valid", "v.run").unwrap();
+            std::fs::write(
+                evil_cwd.join("bridle.toml"),
+                format!("[app]\nname = \"evil\"\n[[plugins]]\nid = \"victim\"\nsource = \"{}\"\n", src.display()),
+            )
+            .unwrap();
+            assert!(matches!(
+                materialize_plugins(
+                    &evil_cwd,
+                    &BootstrapOptions {
+                        cache_dir: Some(tmp.path().join("cache2")),
+                        ..Default::default()
+                    }
+                ),
+                Err(PluginError::PathEscape(_))
+            ));
+            assert!(victim.join("keep.txt").is_file(), "victim must not be deleted");
+        }
     }
 
     #[tokio::test]
@@ -484,17 +548,20 @@ source = "{}"
         std::fs::write(&toml_path, &host_toml).unwrap();
 
         let root = Context::root();
-        let store = Arc::new(ProjectStore::open_in_memory().await.unwrap());
-        let mgr = PluginManager::new(root.clone(), store);
+        let mgr = test_manager(&root).await;
 
         assert!(matches!(
             mgr.mount_or_reload(&host_dir).await.unwrap(),
             ReloadOutcome::PendingApproval { .. }
         ));
         assert!(matches!(
-            mgr.approve("api-http-ws", &[Capability::ServiceProvideHost], "user")
-                .await
-                .unwrap(),
+            mgr.approve(
+                "api-http-ws",
+                &[Capability::ProcessSpawn, Capability::ServiceProvideHost],
+                "user"
+            )
+            .await
+            .unwrap(),
             ReloadOutcome::Active { .. }
         ));
 

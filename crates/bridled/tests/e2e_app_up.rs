@@ -55,9 +55,25 @@ source = "{}"
         .await;
     let mount_res = mount_resp.result.expect("mount should succeed");
     assert_eq!(mount_res["project"], "my-app");
-    assert_eq!(mount_res["plugins"][0]["status"], "active");
+    assert_eq!(mount_res["plugins"][0]["status"], "pending_approval");
     // `exec.sandbox` was required by `[policy]` and not provided -> surfaced clearly.
     assert_eq!(mount_res["missing_required_services"], json!(["exec.sandbox"]));
+
+    // Approve unsandboxed stdio plugin (hash-bound trust stored in GlobalStore).
+    let approve = daemon
+        .handle_request(RpcRequest::new(
+            10,
+            "plugin.approve",
+            json!({
+                "path": cwd_str,
+                "plugin_id": "echoer",
+                "capabilities": ["process.spawn"],
+            }),
+        ))
+        .await
+        .result
+        .unwrap();
+    assert_eq!(approve["status"], "active");
 
     // 3. `command.list` and `command.run` work against the materialized `./bridle_plugins/` plugin.
     let cmds = daemon

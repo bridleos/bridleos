@@ -173,8 +173,25 @@ pub fn materialize_plugins(
         .unwrap_or_else(default_plugin_cache_dir);
     std::fs::create_dir_all(&cache_dir)?;
 
+    let canonical_project = std::fs::canonicalize(project_dir)?;
     let plugins_dir = project_dir.join(PLUGINS_DIR_NAME);
+    if let Ok(meta) = std::fs::symlink_metadata(&plugins_dir)
+        && meta.file_type().is_symlink()
+    {
+        return Err(PluginError::PathEscape(format!(
+            "refusing symlinked plugins directory: {}",
+            plugins_dir.display()
+        )));
+    }
     std::fs::create_dir_all(&plugins_dir)?;
+    let canonical_plugins_dir = std::fs::canonicalize(&plugins_dir)?;
+    if !canonical_plugins_dir.starts_with(&canonical_project) {
+        return Err(PluginError::PathEscape(format!(
+            "plugins directory '{}' escapes project root '{}'",
+            canonical_plugins_dir.display(),
+            canonical_project.display()
+        )));
+    }
 
     let mut seen_ids = HashSet::new();
     let mut materialized = Vec::new();
@@ -320,6 +337,14 @@ fn replace_dir_atomically(dest_dir: &Path, files: &BTreeMap<String, String>) -> 
     let parent = dest_dir.parent().ok_or_else(|| {
         PluginError::PathEscape(format!("invalid destination directory: {}", dest_dir.display()))
     })?;
+    if let Ok(meta) = std::fs::symlink_metadata(dest_dir)
+        && meta.file_type().is_symlink()
+    {
+        return Err(PluginError::PathEscape(format!(
+            "refusing symlinked plugin destination: {}",
+            dest_dir.display()
+        )));
+    }
     std::fs::create_dir_all(parent)?;
     let stage = tempfile::Builder::new()
         .prefix(".bridle-stage-")

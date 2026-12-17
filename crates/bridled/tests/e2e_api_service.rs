@@ -103,6 +103,27 @@ source = "{}"
         .unwrap();
     assert_eq!(mount["project"], "demo-app");
 
+    // Approve unsandboxed stdio tool plugin; static-assets UI plugin auto-applied.
+    let approve = call_daemon(
+        &socket,
+        "plugin.approve",
+        json!({
+            "path": cwd_str,
+            "plugin_id": "demo-tool",
+            "capabilities": ["process.spawn"],
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(approve["status"], "active");
+
+    // Daemon-owned `api.start` fails closed because no `api.service` host plugin is mounted.
+    assert!(
+        call_daemon(&socket, "api.start", json!({ "path": cwd_str }))
+            .await
+            .is_err()
+    );
+
     let assets = call_daemon(
         &socket,
         "plugin.assets_dir",
@@ -190,7 +211,17 @@ source = "{}"
         );
     }
 
-    // 4g. Oversized Content-Length is rejected (413) before allocation.
+    // 4g. Non-object `params` (e.g. `[]`) is rejected (400) so path pinning cannot be bypassed.
+    let arr_body = json!({ "method": "events.list", "params": [] }).to_string();
+    let arr_req = format!(
+        "POST /api/rpc HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer test-secret-token\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        arr_body.len(),
+        arr_body
+    );
+    let arr_resp = raw_http(surface.addr, &arr_req).await;
+    assert!(arr_resp.starts_with("HTTP/1.1 400 Bad Request"));
+
+    // 4h. Oversized Content-Length is rejected (413) before allocation.
     let huge_req = "POST /api/rpc HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer test-secret-token\r\nContent-Length: 999999999\r\nConnection: close\r\n\r\n";
     let huge_resp = raw_http(surface.addr, huge_req).await;
     assert!(huge_resp.starts_with("HTTP/1.1 413 Payload Too Large"));

@@ -6,7 +6,7 @@ use bridle_core::{
     Capability, ConsequenceTier, Context, Event, FiberId, PluginRole, PolicyDecision, PolicyGate,
     is_privileged_host_service,
 };
-use bridle_store::ProjectStore;
+use bridle_store::{GlobalStore, ProjectStore};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::RwLock;
@@ -21,8 +21,6 @@ use crate::manifest::{
 use crate::mcp::McpStdioRuntime;
 use crate::runtime::{PluginInstance, PluginRuntime, StaticAssetsRuntime, StdioRpcRuntime};
 use crate::schema::validate_json_schema;
-
-const HOST_APPROVAL_KV_NS: &str = "__kernel_host_approval__";
 
 /// Default multi-runtime dispatcher supporting `rpc-stdio`, `mcp-stdio`, and `static-assets` plugins.
 #[derive(Default)]
@@ -137,10 +135,13 @@ struct PendingEntry {
 }
 
 /// Manages mounted plugins for a project with blue/green hot-reload,
-/// consequence-tiered capability gating, snapshotting, and rollback.
+/// out-of-repo consequence-tiered capability gating (stored in `GlobalStore`),
+/// hash-bound stdio/host trust, snapshotting, and rollback.
 pub struct PluginManager {
     project_ctx: Context,
+    project_key: String,
     store: Arc<ProjectStore>,
+    global_store: Arc<GlobalStore>,
     runtime: Arc<dyn PluginRuntime>,
     active: RwLock<HashMap<String, ActivePlugin>>,
     /// Services provided by active plugins in this project context.
@@ -150,18 +151,33 @@ pub struct PluginManager {
 }
 
 impl PluginManager {
-    pub fn new(project_ctx: Context, store: Arc<ProjectStore>) -> Self {
-        Self::with_runtime(project_ctx, store, Arc::new(CompositeRuntime::default()))
+    pub fn new(
+        project_ctx: Context,
+        store: Arc<ProjectStore>,
+        global_store: Arc<GlobalStore>,
+        project_key: impl Into<String>,
+    ) -> Self {
+        Self::with_runtime(
+            project_ctx,
+            store,
+            global_store,
+            project_key,
+            Arc::new(CompositeRuntime::default()),
+        )
     }
 
     pub fn with_runtime(
         project_ctx: Context,
         store: Arc<ProjectStore>,
+        global_store: Arc<GlobalStore>,
+        project_key: impl Into<String>,
         runtime: Arc<dyn PluginRuntime>,
     ) -> Self {
         Self {
             project_ctx,
+            project_key: project_key.into(),
             store,
+            global_store,
             runtime,
             active: RwLock::new(HashMap::new()),
             provided_services: Arc::new(RwLock::new(HashMap::new())),
@@ -205,32 +221,54 @@ impl PluginManager {
             }
         }
 
-        // 2. Static consequence-tier check against persisted grants.
-        // For host plugins or privileged providers, approval is additionally bound to
-        // (bundle_hash, provided_services) so same-ID impersonation or new service claims
-        // always require fresh Tier 2 approval.
+        // 2. Static consequence-tier check against out-of-repo grants in `GlobalStore`.
+        // All unsandboxed stdio plugins and all host/privileged providers require hash-bound
+        // trust for `(bundle_hash, provided_services)` stored in `GlobalStore`.
         let requested = manifest.effective_capabilities(role_override);
-        let granted = self.store.list_grants(&plugin_id).await?;
+        let granted = self
+            .global_store
+            .list_grants(&self.project_key, &plugin_id)
+            .await?;
+        let is_stdio = matches!(
+            manifest.runtime.kind,
+            RuntimeKind::RpcStdio | RuntimeKind::McpStdio
+        );
         let is_host_gated =
             effective_role == PluginRole::Host || manifest.provides_privileged_service();
-        let host_binding_valid = if is_host_gated {
-            self.host_approval_matches(&plugin_id, &hash, &manifest.runtime.provide)
+        let needs_hash_trust = is_stdio || is_host_gated;
+        let bundle_trusted = if needs_hash_trust {
+            self.global_store
+                .is_plugin_bundle_trusted(
+                    &self.project_key,
+                    &plugin_id,
+                    &hash,
+                    &manifest.runtime.provide,
+                )
                 .await?
         } else {
             true
         };
 
         let mut decision = PolicyGate::evaluate(&requested, &granted);
-        if is_host_gated && !host_binding_valid {
+        if needs_hash_trust && !bundle_trusted {
+            let mut required_caps = Vec::new();
+            if is_stdio {
+                required_caps.push(Capability::ProcessSpawn);
+            }
+            if is_host_gated {
+                required_caps.push(Capability::ServiceProvideHost);
+            }
             match &mut decision {
                 PolicyDecision::RequiresApproval { pending } => {
-                    if !pending.contains(&Capability::ServiceProvideHost) {
-                        pending.push(Capability::ServiceProvideHost);
+                    for c in required_caps {
+                        if !pending.contains(&c) {
+                            pending.push(c);
+                        }
                     }
                 }
                 _ => {
                     decision = PolicyDecision::RequiresApproval {
-                        pending: vec![Capability::ServiceProvideHost],
+                        pending: required_caps,
                     };
                 }
             }
@@ -259,7 +297,11 @@ impl PluginManager {
                 self.project_ctx.emit(Event::new(
                     "plugin.approval_required",
                     "bridle-plugin",
-                    json!({ "plugin_id": plugin_id, "pending": pending }),
+                    json!({
+                        "project_path": self.project_key,
+                        "plugin_id": plugin_id,
+                        "pending": pending,
+                    }),
                 ));
                 return Ok(ReloadOutcome::PendingApproval { plugin_id, pending });
             }
@@ -365,6 +407,7 @@ impl PluginManager {
             "plugin.active",
             "bridle-plugin",
             json!({
+                "project_path": self.project_key,
                 "plugin_id": plugin_id,
                 "version": manifest.plugin.version,
                 "role": effective_role,
@@ -446,32 +489,8 @@ impl PluginManager {
         Ok(())
     }
 
-    async fn host_approval_matches(
-        &self,
-        plugin_id: &str,
-        bundle_hash: &str,
-        provided_services: &[String],
-    ) -> Result<bool> {
-        let Some(val) = self.store.kv_get(HOST_APPROVAL_KV_NS, plugin_id).await? else {
-            return Ok(false);
-        };
-        let saved_hash = val.get("hash").and_then(Value::as_str).unwrap_or("");
-        let mut expected_services = provided_services.to_vec();
-        expected_services.sort();
-        let saved_services: Vec<String> = val
-            .get("services")
-            .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(Value::as_str)
-                    .map(ToOwned::to_owned)
-                    .collect()
-            })
-            .unwrap_or_default();
-        Ok(saved_hash == bundle_hash && saved_services == expected_services)
-    }
-
-    /// Persist user approval for Tier 2 capabilities and immediately mount/reload the plugin.
+    /// Persist user approval for Tier 2 capabilities (and hash-bound trust) in `GlobalStore`
+    /// and immediately mount/reload the plugin.
     pub async fn approve(
         &self,
         plugin_id: &str,
@@ -479,12 +498,14 @@ impl PluginManager {
         granted_by: &str,
     ) -> Result<ReloadOutcome> {
         for cap in caps {
-            self.store
-                .grant_capability(plugin_id, cap, granted_by)
+            self.global_store
+                .grant_capability(&self.project_key, plugin_id, cap, granted_by)
                 .await?;
         }
-        if caps.contains(&Capability::ServiceProvideHost) {
-            let pending_dir = {
+        if caps.contains(&Capability::ProcessSpawn)
+            || caps.contains(&Capability::ServiceProvideHost)
+        {
+            let target_dir = {
                 let pending = self.pending_dirs.read().await;
                 if let Some(entry) = pending.get(plugin_id) {
                     Some(entry.dir.clone())
@@ -496,16 +517,16 @@ impl PluginManager {
                         .map(|p| p.dir.clone())
                 }
             };
-            if let Some(dir) = pending_dir {
+            if let Some(dir) = target_dir {
                 let (manifest, _) = PluginManifest::load_from_dir(&dir)?;
                 let (_, hash) = bundle_plugin_dir(&dir)?;
-                let mut svcs = manifest.runtime.provide.clone();
-                svcs.sort();
-                self.store
-                    .kv_set(
-                        HOST_APPROVAL_KV_NS,
+                self.global_store
+                    .trust_plugin_bundle(
+                        &self.project_key,
                         plugin_id,
-                        &json!({ "hash": hash, "services": svcs }),
+                        &hash,
+                        &manifest.runtime.provide,
+                        granted_by,
                     )
                     .await?;
             }
@@ -573,9 +594,12 @@ impl PluginManager {
             });
         }
 
-        // 2. Verify any Tier 2 command-level required capabilities are granted.
+        // 2. Verify any Tier 2 command-level required capabilities are granted in GlobalStore.
         if !spec.required_capabilities.is_empty() {
-            let granted = self.store.list_grants(&plugin_id).await?;
+            let granted = self
+                .global_store
+                .list_grants(&self.project_key, &plugin_id)
+                .await?;
             for cap in &spec.required_capabilities {
                 if cap.tier() == ConsequenceTier::Tier2ApprovalRequired && !granted.contains(cap) {
                     return Err(PluginError::MissingCapability {
@@ -656,7 +680,10 @@ impl PluginManager {
         };
 
         let (files, _) = bundle_plugin_dir(&dir)?;
-        let grants = self.store.list_grants(plugin_id).await?;
+        let grants = self
+            .global_store
+            .list_grants(&self.project_key, plugin_id)
+            .await?;
         let latest_snapshot_id = self
             .store
             .latest_snapshot(plugin_id)
@@ -740,8 +767,23 @@ impl PluginManager {
         self.check_service_and_command_collisions(plugin_id, staged_role, &staged_manifest)
             .await?;
 
+        // Verify `inject` dependencies BEFORE writing live files.
+        {
+            let services = self.provided_services.read().await;
+            for dep in &staged_manifest.runtime.inject {
+                if !self.project_ctx.has_service(dep) && !services.contains_key(dep) {
+                    return Err(PluginError::Core(bridle_core::KernelError::MissingService(
+                        dep.clone(),
+                    )));
+                }
+            }
+        }
+
         // 3. Dry-run validate (manifest parse + PolicyGate + init + ping for auto-approved).
-        let granted = self.store.list_grants(plugin_id).await?;
+        let granted = self
+            .global_store
+            .list_grants(&self.project_key, plugin_id)
+            .await?;
         let report = validate_plugin_dir(staging.path(), &granted).await;
         if !report.valid {
             return Ok(MutationOutcome::ValidationFailed { report });

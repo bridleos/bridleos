@@ -58,7 +58,7 @@ enabled = true
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
 
-    // 1. Mount the music repo project.
+    // 1. Mount the music repo project (unsandboxed stdio plugin requires first-run approval).
     let mount_res = call_daemon(
         &sock,
         "project.mount",
@@ -67,7 +67,20 @@ enabled = true
     .await
     .unwrap();
     assert_eq!(mount_res["project"], "my-songs");
-    assert_eq!(mount_res["plugins"][0]["status"], "active");
+    assert_eq!(mount_res["plugins"][0]["status"], "pending_approval");
+
+    let approve_res = call_daemon(
+        &sock,
+        "plugin.approve",
+        json!({
+            "path": project_dir.display().to_string(),
+            "plugin_id": "song-to-html",
+            "capabilities": ["process.spawn"],
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(approve_res["status"], "active");
 
     // 2. Render the song file via song.render.
     let render_res = call_daemon(
