@@ -169,6 +169,8 @@ impl PluginInstance for StdioRpcInstance {
 pub struct StdioRpcRuntime {
     pub request_timeout: Duration,
     pub command_timeout: Duration,
+    /// Optional authoritative project root injected as `BRIDLE_PROJECT_ROOT`.
+    pub project_root: Option<std::path::PathBuf>,
 }
 
 impl Default for StdioRpcRuntime {
@@ -176,6 +178,7 @@ impl Default for StdioRpcRuntime {
         Self {
             request_timeout: Duration::from_secs(3),
             command_timeout: Duration::from_secs(1200),
+            project_root: None,
         }
     }
 }
@@ -208,6 +211,9 @@ impl PluginRuntime for StdioRpcRuntime {
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
             .kill_on_drop(true);
+        if let Some(ref root) = self.project_root {
+            cmd.env("BRIDLE_PROJECT_ROOT", root);
+        }
 
         let mut child = cmd.spawn().map_err(|e| PluginError::HealthCheckFailed {
             plugin_id: manifest.plugin.id.clone(),

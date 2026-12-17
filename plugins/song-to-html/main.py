@@ -2,10 +2,30 @@ import html
 import json
 import os
 import re
+import stat
 import sys
 
+MAX_SONG_BYTES = 1024 * 1024
 CHORD_RE = re.compile(r"\[([A-G][#b]?[^\]]*)\]")
-SECTION_RE = re.compile(r"^\[(Verse|Chorus|Bridge|Intro|Outro|Pre-Chorus|Solo)[^\]]*\]$", re.I)
+SECTION_RE = re.compile(r"^\[(Verse|Chorus|Bridge|Intro|Outro|Pre-Chorus|Solo|Coda|Interlude|Tag)[^\]]*\]$", re.I)
+
+
+def read_safe_song_file(raw_path: str) -> tuple[str, str]:
+    project_root = os.environ.get("BRIDLE_PROJECT_ROOT")
+    if not project_root:
+        raise ValueError("BRIDLE_PROJECT_ROOT is not set; refusing file read")
+    real_root = os.path.realpath(project_root)
+    candidate = raw_path if os.path.isabs(raw_path) else os.path.join(real_root, raw_path)
+    real_target = os.path.realpath(candidate)
+    if real_target != real_root and not real_target.startswith(real_root + os.sep):
+        raise ValueError("song file path escapes project root")
+    st = os.stat(real_target)
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError("song file must be a regular file")
+    if st.st_size > MAX_SONG_BYTES:
+        raise ValueError(f"song file exceeds {MAX_SONG_BYTES} byte limit")
+    with open(real_target, "r", encoding="utf-8") as f:
+        return real_target, f.read()
 
 
 def render_song_html(text: str, title: str = "Untitled Song", theme: str = "light") -> str:
@@ -68,10 +88,8 @@ def handle(req: dict):
         if cmd == "song.render":
             theme = args.get("theme", "light")
             if "file" in args:
-                path = args["file"]
-                with open(path, "r", encoding="utf-8") as f:
-                    text = f.read()
-                title = args.get("title") or os.path.splitext(os.path.basename(path))[0]
+                real_path, text = read_safe_song_file(args["file"])
+                title = args.get("title") or os.path.splitext(os.path.basename(real_path))[0]
             elif "text" in args:
                 text = args["text"]
                 title = args.get("title", "Untitled Song")

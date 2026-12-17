@@ -30,6 +30,19 @@ pub struct CompositeRuntime {
     static_assets: StaticAssetsRuntime,
 }
 
+impl CompositeRuntime {
+    pub fn with_project_root(project_root: PathBuf) -> Self {
+        Self {
+            rpc: StdioRpcRuntime {
+                project_root: Some(project_root),
+                ..StdioRpcRuntime::default()
+            },
+            mcp: McpStdioRuntime::default(),
+            static_assets: StaticAssetsRuntime,
+        }
+    }
+}
+
 #[async_trait::async_trait]
 impl PluginRuntime for CompositeRuntime {
     async fn spawn(
@@ -157,13 +170,9 @@ impl PluginManager {
         global_store: Arc<GlobalStore>,
         project_key: impl Into<String>,
     ) -> Self {
-        Self::with_runtime(
-            project_ctx,
-            store,
-            global_store,
-            project_key,
-            Arc::new(CompositeRuntime::default()),
-        )
+        let key = project_key.into();
+        let runtime = Arc::new(CompositeRuntime::with_project_root(PathBuf::from(&key)));
+        Self::with_runtime(project_ctx, store, global_store, key, runtime)
     }
 
     pub fn with_runtime(
