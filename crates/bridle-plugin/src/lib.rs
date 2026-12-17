@@ -2,6 +2,7 @@
 //! rollback, and built-in plugin authoring primitives for Bridle.
 
 pub mod author;
+pub mod bootstrap;
 pub mod error;
 pub mod manager;
 pub mod manifest;
@@ -11,15 +12,19 @@ pub mod schema;
 pub mod supervisor;
 
 pub use author::{ValidationReport, plugin_contract, scaffold_python_plugin, validate_plugin_dir};
+pub use bootstrap::{
+    BootstrapOptions, BootstrapReport, LOCKFILE_NAME, LockedPlugin, Lockfile, MaterializedPlugin,
+    PLUGINS_DIR_NAME, bootstrap_app_template, default_plugin_cache_dir, materialize_plugins,
+};
 pub use error::{PluginError, Result};
 pub use manager::{
     CommandCatalogEntry, CompositeRuntime, MutationOutcome, PluginInspection, PluginManager,
     ReloadOutcome, ServiceCatalogEntry,
 };
 pub use manifest::{
-    CapabilitiesConfig, CommandSpec, IntelligenceConfig, PluginManifest, PluginMeta,
-    ProjectManifest, ProjectMeta, ProjectPluginRef, RuntimeConfig, RuntimeKind, ViewSpec,
-    bundle_plugin_dir, restore_plugin_files,
+    AppMeta, CapabilitiesConfig, CommandSpec, IntelligenceConfig, PluginManifest, PluginMeta,
+    PolicyConfig, ProjectManifest, ProjectMeta, ProjectPluginRef, RuntimeConfig, RuntimeKind,
+    SurfaceConfig, ViewSpec, WebSurfaceConfig, bundle_plugin_dir, restore_plugin_files,
 };
 pub use mcp::{McpStdioInstance, McpStdioRuntime};
 pub use runtime::{
@@ -346,5 +351,101 @@ allow = ["ui.view"]
 
         mgr.dispose_all().await;
         root.dispose().await;
+    }
+
+    #[tokio::test]
+    async fn m2_materialize_plugins_lockfile_cache_and_mismatch() {
+        let tmp = tempdir().unwrap();
+        let src_plugin = tmp.path().join("src-plugins/hello");
+        scaffold_python_plugin(&src_plugin, "hello", "Hello plugin", "hello.say").unwrap();
+
+        let cache_dir = tmp.path().join("cache");
+        let cwd = tmp.path().join("app-cwd");
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::write(
+            cwd.join("bridle.toml"),
+            format!(
+                r#"[app]
+name = "test-app"
+default_surface = "cli"
+
+[[plugins]]
+id = "hello"
+source = "{}"
+"#,
+                src_plugin.display()
+            ),
+        )
+        .unwrap();
+
+        // 1. First materialize populates `./bridle_plugins/hello`, `bridle.lock`, and cache.
+        let opts = BootstrapOptions {
+            cache_dir: Some(cache_dir.clone()),
+            ..Default::default()
+        };
+        let r1 = materialize_plugins(&cwd, &opts).unwrap();
+        assert_eq!(r1.project_name, "test-app");
+        assert_eq!(r1.materialized.len(), 1);
+        assert!(!r1.materialized[0].from_cache);
+        assert!(cwd.join("bridle_plugins/hello/plugin.toml").is_file());
+        assert!(cwd.join("bridle.lock").is_file());
+
+        // 2. Removing `./bridle_plugins` and re-running restores from cache offline.
+        std::fs::remove_dir_all(cwd.join("bridle_plugins")).unwrap();
+        let r2 = materialize_plugins(&cwd, &opts).unwrap();
+        assert!(r2.materialized[0].from_cache);
+        assert!(cwd.join("bridle_plugins/hello/plugin.toml").is_file());
+
+        // 3. Tampering with source (with cold cache) triggers LockfileMismatch unless update_lock=true.
+        std::fs::remove_dir_all(&cache_dir).unwrap();
+        std::fs::write(src_plugin.join("extra.txt"), "changed").unwrap();
+        let mismatch = materialize_plugins(&cwd, &opts);
+        assert!(matches!(mismatch, Err(PluginError::LockfileMismatch { .. })));
+
+        let updated = materialize_plugins(
+            &cwd,
+            &BootstrapOptions {
+                cache_dir: Some(cache_dir),
+                update_lock: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_ne!(updated.materialized[0].sha256, r1.materialized[0].sha256);
+    }
+
+    #[tokio::test]
+    async fn m2_bootstrap_app_template_rewrites_relative_sources() {
+        let tmp = tempdir().unwrap();
+        let template_dir = tmp.path().join("template");
+        let rel_plugin = template_dir.join("plugins/greeter");
+        scaffold_python_plugin(&rel_plugin, "greeter", "Greeter", "greet.run").unwrap();
+
+        std::fs::write(
+            template_dir.join("bridle.toml"),
+            r#"[app]
+name = "greeter-app"
+
+[[plugins]]
+id = "greeter"
+source = "./plugins/greeter"
+"#,
+        )
+        .unwrap();
+
+        let target_cwd = tmp.path().join("fresh-cwd");
+        let manifest_path = bootstrap_app_template(&template_dir, &target_cwd).unwrap();
+        assert!(manifest_path.is_file());
+
+        let report = materialize_plugins(
+            &target_cwd,
+            &BootstrapOptions {
+                cache_dir: Some(tmp.path().join("cache")),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(report.materialized.len(), 1);
+        assert!(target_cwd.join("bridle_plugins/greeter/main.py").is_file());
     }
 }

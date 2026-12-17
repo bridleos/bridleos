@@ -5,7 +5,10 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use bridle_core::CapabilitySet;
-use bridle_plugin::{plugin_contract, scaffold_python_plugin, validate_plugin_dir};
+use bridle_plugin::{
+    BootstrapOptions, bootstrap_app_template, materialize_plugins, plugin_contract,
+    scaffold_python_plugin, validate_plugin_dir,
+};
 use bridle_rpc::{call_daemon, default_socket_path};
 use clap::{Parser, Subcommand};
 use serde_json::{Value, json};
@@ -27,6 +30,35 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
+    /// Bootstrap `./bridle_plugins/` from `bridle.toml` (verifying `bridle.lock`) and mount the app.
+    Up {
+        #[arg(default_value = ".")]
+        path: PathBuf,
+        /// Optional app template directory containing `bridle.toml` to copy into `path`.
+        #[arg(long)]
+        app: Option<PathBuf>,
+        /// Re-compute and update `bridle.lock` hashes if plugin sources changed.
+        #[arg(long, default_value_t = false)]
+        update_lock: bool,
+        /// Only materialize `./bridle_plugins/` and `bridle.lock`; do not mount into bridled.
+        #[arg(long, default_value_t = false)]
+        no_mount: bool,
+    },
+    /// Tear down and unmount a BridleOS app/project in `path` (alias for `unmount`).
+    Down {
+        #[arg(default_value = ".")]
+        path: PathBuf,
+    },
+    /// List typed commands exposed by active plugins in a mounted project.
+    Commands {
+        #[arg(long, default_value = ".")]
+        path: PathBuf,
+    },
+    /// List services provided by active plugins in a mounted project.
+    Services {
+        #[arg(long, default_value = ".")]
+        path: PathBuf,
+    },
     /// Detect project shape, create `.bridle/bridle.toml`, and mount it in one step.
     Init {
         #[arg(default_value = ".")]
@@ -289,6 +321,72 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let socket = cli.socket.unwrap_or_else(default_socket_path);
 
     match cli.command {
+        Commands::Up {
+            path,
+            app,
+            update_lock,
+            no_mount,
+        } => {
+            std::fs::create_dir_all(&path)?;
+            if let Some(app_dir) = app {
+                bootstrap_app_template(&app_dir, &path)?;
+            }
+            let report = materialize_plugins(
+                &path,
+                &BootstrapOptions {
+                    update_lock,
+                    ..Default::default()
+                },
+            )?;
+            if no_mount {
+                print_json(&json!({
+                    "bootstrap": report,
+                    "mounted": false,
+                }));
+            } else {
+                ensure_daemon_running(&socket, cli.no_autostart).await?;
+                let mount = call_daemon(
+                    &socket,
+                    "project.mount",
+                    json!({ "path": resolve_path(&path) }),
+                )
+                .await?;
+                print_json(&json!({
+                    "bootstrap": report,
+                    "mount": mount,
+                }));
+            }
+        }
+        Commands::Down { path } => {
+            ensure_daemon_running(&socket, cli.no_autostart).await?;
+            let res = call_daemon(
+                &socket,
+                "project.unmount",
+                json!({ "path": resolve_path(&path) }),
+            )
+            .await?;
+            print_json(&res);
+        }
+        Commands::Commands { path } => {
+            ensure_daemon_running(&socket, cli.no_autostart).await?;
+            let res = call_daemon(
+                &socket,
+                "command.list",
+                json!({ "path": resolve_path(&path) }),
+            )
+            .await?;
+            print_json(&res);
+        }
+        Commands::Services { path } => {
+            ensure_daemon_running(&socket, cli.no_autostart).await?;
+            let res = call_daemon(
+                &socket,
+                "service.list",
+                json!({ "path": resolve_path(&path) }),
+            )
+            .await?;
+            print_json(&res);
+        }
         Commands::Init {
             path,
             name,

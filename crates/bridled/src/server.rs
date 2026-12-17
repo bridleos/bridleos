@@ -157,15 +157,9 @@ impl Daemon {
 
     async fn handle_mount(&self, params: Value) -> Result<Value, (i64, String)> {
         let path = canonical_project_path(&params)?;
-        let manifest_path = path.join(".bridle/bridle.toml");
-        let raw = std::fs::read_to_string(&manifest_path).map_err(|e| {
-            (
-                -32000,
-                format!("failed to read {}: {e}", manifest_path.display()),
-            )
-        })?;
-        let manifest: ProjectManifest =
-            toml::from_str(&raw).map_err(|e| (-32000, format!("invalid bridle.toml: {e}")))?;
+        let (manifest, manifest_path) = ProjectManifest::load_from_dir(&path)
+            .map_err(|e| (-32000, format!("failed to load project manifest: {e}")))?;
+        let project_name = manifest.display_name().to_string();
 
         // Unmount previous instance if already mounted at this path.
         if let Some(prev) = self.projects.write().await.remove(&path) {
@@ -173,7 +167,10 @@ impl Daemon {
             prev.project_ctx.dispose().await;
         }
 
-        let db_path = path.join(".bridle/state.db");
+        let bridle_dir = path.join(".bridle");
+        std::fs::create_dir_all(&bridle_dir)
+            .map_err(|e| (-32000, format!("failed to create {}: {e}", bridle_dir.display())))?;
+        let db_path = bridle_dir.join("state.db");
         let store = Arc::new(
             ProjectStore::open(&db_path)
                 .await
@@ -181,24 +178,23 @@ impl Daemon {
         );
 
         self.global_store
-            .upsert_project(
-                &manifest.project.name,
-                &path.display().to_string(),
-                &manifest.project.name,
-            )
+            .upsert_project(&project_name, &path.display().to_string(), &project_name)
             .await
             .map_err(|e| (-32000, e.to_string()))?;
 
         let project_ctx = self
             .root_ctx
-            .fork(format!("project:{}", manifest.project.name))
+            .fork(format!("project:{project_name}"))
             .map_err(|e| (-32000, e.to_string()))?;
         let manager = PluginManager::new(project_ctx.clone(), store.clone());
         let supervisor = ProcessSupervisor::new(project_ctx.clone());
 
         let mut results = Vec::new();
         for pref in manifest.plugins.iter().filter(|p| p.enabled) {
-            let plugin_dir = if pref.source.starts_with('/') {
+            let materialized = path.join(bridle_plugin::PLUGINS_DIR_NAME).join(&pref.id);
+            let plugin_dir = if materialized.join("plugin.toml").is_file() {
+                materialized
+            } else if pref.source.starts_with('/') {
                 PathBuf::from(&pref.source)
             } else {
                 path.join(&pref.source)
@@ -228,10 +224,23 @@ impl Daemon {
             }
         }
 
+        // Check `[policy].require_services` against active providers + kernel context.
+        let active_services = manager.list_services().await;
+        let missing_required_services: Vec<String> = manifest
+            .policy
+            .require_services
+            .iter()
+            .filter(|req| {
+                !project_ctx.has_service(req)
+                    && !active_services.iter().any(|s| &s.service == *req)
+            })
+            .cloned()
+            .collect();
+
         self.projects.write().await.insert(
             path.clone(),
             MountedProject {
-                name: manifest.project.name.clone(),
+                name: project_name.clone(),
                 project_ctx,
                 store,
                 plugins: manager,
@@ -240,9 +249,11 @@ impl Daemon {
         );
 
         Ok(json!({
-            "project": manifest.project.name,
+            "project": project_name,
             "path": path.display().to_string(),
+            "manifest": manifest_path.display().to_string(),
             "plugins": results,
+            "missing_required_services": missing_required_services,
         }))
     }
 

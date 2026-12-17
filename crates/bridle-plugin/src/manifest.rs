@@ -10,14 +10,119 @@ const BINARY_SNAPSHOT_PREFIX: &str = "__bridle_base64__:";
 
 use crate::error::Result;
 
-/// Project-level manifest (`.bridle/bridle.toml`).
+/// Project- or App-level manifest (`./bridle.toml` or `.bridle/bridle.toml`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProjectManifest {
-    pub project: ProjectMeta,
+    #[serde(default)]
+    pub project: Option<ProjectMeta>,
+    #[serde(default)]
+    pub app: Option<AppMeta>,
+    #[serde(default)]
+    pub policy: PolicyConfig,
+    #[serde(default)]
+    pub surface: SurfaceConfig,
     #[serde(default)]
     pub intelligence: IntelligenceConfig,
     #[serde(default)]
     pub plugins: Vec<ProjectPluginRef>,
+}
+
+impl ProjectManifest {
+    /// Locate `./bridle.toml` (preferred) or `.bridle/bridle.toml` (legacy Phase 1) inside `dir`.
+    pub fn find_in_dir(dir: impl AsRef<Path>) -> Option<PathBuf> {
+        let root = dir.as_ref();
+        let top = root.join("bridle.toml");
+        if top.is_file() {
+            return Some(top);
+        }
+        let nested = root.join(".bridle/bridle.toml");
+        if nested.is_file() {
+            return Some(nested);
+        }
+        None
+    }
+
+    /// Load `./bridle.toml` or `.bridle/bridle.toml` from `dir`.
+    pub fn load_from_dir(dir: impl AsRef<Path>) -> Result<(Self, PathBuf)> {
+        let path = Self::find_in_dir(dir.as_ref()).ok_or_else(|| {
+            crate::error::PluginError::NotFound(format!(
+                "bridle.toml or .bridle/bridle.toml in {}",
+                dir.as_ref().display()
+            ))
+        })?;
+        let raw = std::fs::read_to_string(&path)?;
+        let manifest: Self = toml::from_str(&raw)?;
+        Ok((manifest, path))
+    }
+
+    /// Canonical project/app name from `[app]` or `[project]`.
+    pub fn display_name(&self) -> &str {
+        if let Some(app) = &self.app {
+            &app.name
+        } else if let Some(proj) = &self.project {
+            &proj.name
+        } else {
+            "unnamed"
+        }
+    }
+
+    /// Configured default surface (`cli`, `tui`, `web`, `gui`).
+    pub fn default_surface(&self) -> &str {
+        if let Some(app) = &self.app {
+            &app.default_surface
+        } else if let Some(proj) = &self.project {
+            &proj.default_surface
+        } else {
+            "cli"
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppMeta {
+    pub name: String,
+    #[serde(default = "default_version")]
+    pub version: String,
+    #[serde(default = "default_surface")]
+    pub default_surface: String,
+}
+
+fn default_version() -> String {
+    "0.1.0".into()
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PolicyConfig {
+    #[serde(default)]
+    pub preset: Option<String>,
+    #[serde(default)]
+    pub require_services: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SurfaceConfig {
+    #[serde(default)]
+    pub web: Option<WebSurfaceConfig>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WebSurfaceConfig {
+    #[serde(default = "default_api_service")]
+    pub service: String,
+    #[serde(default)]
+    pub ui_plugin: Option<String>,
+    #[serde(default = "default_loopback_bind")]
+    pub bind: String,
+    #[serde(default)]
+    pub open_browser: bool,
+}
+
+fn default_api_service() -> String {
+    "api.service".into()
+}
+
+fn default_loopback_bind() -> String {
+    "127.0.0.1:0".into()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

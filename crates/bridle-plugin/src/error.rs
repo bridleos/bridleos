@@ -51,6 +51,16 @@ pub enum PluginError {
         reason: String,
     },
 
+    #[error("lockfile hash mismatch for plugin '{plugin_id}': expected {expected}, got {actual}")]
+    LockfileMismatch {
+        plugin_id: String,
+        expected: String,
+        actual: String,
+    },
+
+    #[error("plugin source error for '{plugin_id}': {message}")]
+    SourceError { plugin_id: String, message: String },
+
     #[error("not found: {0}")]
     NotFound(String),
 
