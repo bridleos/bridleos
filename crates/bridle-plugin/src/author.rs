@@ -134,6 +134,18 @@ pub async fn validate_plugin_dir(
             _ => vec![],
         };
 
+    // Never execute unapproved Tier 2 plugin code during dry-run validation.
+    if !requires_approval.is_empty() {
+        return ValidationReport {
+            valid: true,
+            plugin_id: Some(manifest.plugin.id),
+            version: Some(manifest.plugin.version),
+            requires_approval,
+            ping_ok: false,
+            error: None,
+        };
+    }
+
     let runtime = CompositeRuntime::default();
     let instance = match runtime.spawn(&manifest, dir).await {
         Ok(inst) => inst,

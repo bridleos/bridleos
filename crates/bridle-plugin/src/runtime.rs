@@ -12,7 +12,7 @@ use tokio::sync::Mutex;
 use tokio::time::timeout;
 
 use crate::error::{PluginError, Result};
-use crate::manifest::{PluginManifest, RuntimeKind};
+use crate::manifest::{PluginManifest, RuntimeKind, resolve_safe_assets_dir};
 
 /// A running plugin instance managed by the kernel.
 #[async_trait]
@@ -291,12 +291,10 @@ impl PluginRuntime for StaticAssetsRuntime {
                 manifest.runtime.kind
             )));
         }
-        let rel = manifest
-            .runtime
-            .assets_dir
-            .as_deref()
-            .unwrap_or("./dist");
-        let assets_path = plugin_dir.join(rel);
+        let assets_path = resolve_safe_assets_dir(
+            plugin_dir,
+            manifest.runtime.assets_dir.as_deref(),
+        )?;
         Ok(Box::new(StaticAssetsInstance {
             plugin_id: manifest.plugin.id.clone(),
             assets_path,

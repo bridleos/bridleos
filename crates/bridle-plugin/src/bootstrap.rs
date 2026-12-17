@@ -1,7 +1,7 @@
 //! `cwd` app bootstrap: plugin source resolution, cache, `bridle.lock` verification,
 //! and materialization into `./bridle_plugins/`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::{PluginError, Result};
 use crate::manifest::{
     PluginManifest, ProjectManifest, ProjectPluginRef, bundle_plugin_dir, restore_plugin_files,
+    validate_plugin_id,
 };
 
 pub const PLUGINS_DIR_NAME: &str = "bridle_plugins";
@@ -175,8 +176,16 @@ pub fn materialize_plugins(
     let plugins_dir = project_dir.join(PLUGINS_DIR_NAME);
     std::fs::create_dir_all(&plugins_dir)?;
 
+    let mut seen_ids = HashSet::new();
     let mut materialized = Vec::new();
     for pref in manifest.plugins.iter().filter(|p| p.enabled) {
+        validate_plugin_id(&pref.id)?;
+        if !seen_ids.insert(pref.id.clone()) {
+            return Err(PluginError::InvalidManifest {
+                plugin_id: pref.id.clone(),
+                reason: "duplicate plugin id in bridle.toml".into(),
+            });
+        }
         let item = materialize_one(
             project_dir,
             &plugins_dir,
@@ -211,10 +220,13 @@ fn materialize_one(
 ) -> Result<MaterializedPlugin> {
     let dest_dir = plugins_dir.join(&pref.id);
     let locked = lockfile.get(&pref.id).cloned();
+    let is_remote = pref.source.starts_with("git+");
 
-    // Fast path: if locked for this exact source and present in cache (and not updating lock),
-    // materialize offline directly from the global cache.
-    if !update_lock
+    // Fast path for remote sources only: if locked for this exact source and present in cache,
+    // materialize offline directly from the global cache. Local sources are always rehashed
+    // so local edits are never silently ignored.
+    if is_remote
+        && !update_lock
         && let Some(ref entry) = locked
         && entry.source == pref.source
     {
@@ -222,7 +234,7 @@ fn materialize_one(
         if cached_path.is_dir() {
             let (files, actual_hash) = bundle_plugin_dir(&cached_path)?;
             if actual_hash == entry.sha256 {
-                replace_dir_with_files(&dest_dir, &files)?;
+                replace_dir_atomically(&dest_dir, &files)?;
                 return Ok(MaterializedPlugin {
                     id: pref.id.clone(),
                     version: entry.version.clone(),
@@ -237,7 +249,27 @@ fn materialize_one(
 
     // Resolve source into a local directory (local path, builtin, or git clone into tempdir).
     let (source_dir, _temp_guard) = resolve_source_dir(project_dir, builtin_dir, pref)?;
+    if let (Ok(c_src), Ok(c_dst)) = (
+        std::fs::canonicalize(&source_dir),
+        std::fs::canonicalize(&dest_dir),
+    ) && c_src == c_dst
+    {
+        return Err(PluginError::SourceError {
+            plugin_id: pref.id.clone(),
+            message: "plugin source directory cannot be the same as ./bridle_plugins/<id>".into(),
+        });
+    }
+
     let (plugin_manifest, _) = PluginManifest::load_from_dir(&source_dir)?;
+    if plugin_manifest.plugin.id != pref.id {
+        return Err(PluginError::InvalidManifest {
+            plugin_id: pref.id.clone(),
+            reason: format!(
+                "manifest plugin.id '{}' does not match bridle.toml id '{}'",
+                plugin_manifest.plugin.id, pref.id
+            ),
+        });
+    }
     let (files, sha256) = bundle_plugin_dir(&source_dir)?;
 
     // Verify lockfile digest unless `--update-lock` was passed.
@@ -253,14 +285,19 @@ fn materialize_one(
         });
     }
 
-    // Populate global cache `<cache>/<id>/<sha256>/`.
+    // Populate (or heal) global cache `<cache>/<id>/<sha256>/`.
     let cached_path = cache_dir.join(&pref.id).join(&sha256);
-    if !cached_path.is_dir() {
-        restore_plugin_files(&cached_path, &files)?;
+    let from_cache = if cached_path.is_dir() {
+        bundle_plugin_dir(&cached_path).is_ok_and(|(_, h)| h == sha256)
+    } else {
+        false
+    };
+    if !from_cache {
+        replace_dir_atomically(&cached_path, &files)?;
     }
 
-    // Materialize into `<cwd>/bridle_plugins/<id>/`.
-    replace_dir_with_files(&dest_dir, &files)?;
+    // Materialize into `<cwd>/bridle_plugins/<id>/` atomically.
+    replace_dir_atomically(&dest_dir, &files)?;
 
     lockfile.upsert(LockedPlugin {
         id: pref.id.clone(),
@@ -275,15 +312,25 @@ fn materialize_one(
         source: pref.source.clone(),
         sha256,
         dest_dir: dest_dir.display().to_string(),
-        from_cache: false,
+        from_cache,
     })
 }
 
-fn replace_dir_with_files(dest_dir: &Path, files: &BTreeMap<String, String>) -> Result<()> {
+fn replace_dir_atomically(dest_dir: &Path, files: &BTreeMap<String, String>) -> Result<()> {
+    let parent = dest_dir.parent().ok_or_else(|| {
+        PluginError::PathEscape(format!("invalid destination directory: {}", dest_dir.display()))
+    })?;
+    std::fs::create_dir_all(parent)?;
+    let stage = tempfile::Builder::new()
+        .prefix(".bridle-stage-")
+        .tempdir_in(parent)?;
+    restore_plugin_files(stage.path(), files)?;
+    let staged_path = stage.keep();
     if dest_dir.exists() {
         std::fs::remove_dir_all(dest_dir)?;
     }
-    restore_plugin_files(dest_dir, files)
+    std::fs::rename(&staged_path, dest_dir)?;
+    Ok(())
 }
 
 fn is_relative_local_source(source: &str) -> bool {
@@ -310,14 +357,10 @@ fn resolve_source_dir(
                 return Ok((candidate, None));
             }
         }
-        let local_existing = project_dir.join(PLUGINS_DIR_NAME).join(builtin_id);
-        if local_existing.is_dir() {
-            return Ok((local_existing, None));
-        }
         return Err(PluginError::SourceError {
             plugin_id: pref.id.clone(),
             message: format!(
-                "builtin plugin '{builtin_id}' not found (set BRIDLE_BUILTIN_PLUGINS_DIR or materialize into ./bridle_plugins/{builtin_id})"
+                "builtin plugin '{builtin_id}' not found (set BRIDLE_BUILTIN_PLUGINS_DIR)"
             ),
         });
     }
@@ -334,6 +377,7 @@ fn resolve_source_dir(
             cmd.arg("--branch").arg(r);
         }
         let status = cmd
+            .arg("--")
             .arg(repo_url)
             .arg(tmp.path())
             .status()

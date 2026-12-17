@@ -118,6 +118,7 @@ source = "{}"
         project_path: cwd.clone(),
         ui_dir: Some(ui_dir),
         bind_addr: "127.0.0.1:0".into(),
+        allow_non_loopback: false,
         auth_token: Some("test-secret-token".into()),
     })
     .await
@@ -174,8 +175,36 @@ source = "{}"
     assert_eq!(body_json["ok"], true);
     assert_eq!(body_json["result"]["echo"]["hello"], "world");
 
-    // 4f. SSE endpoint streams the `command.completed` event emitted by bridled.
-    let sse_req = "GET /api/events?after_seq=0&topic=command.&max_events=1&token=test-secret-token HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+    // 4f. Privileged daemon RPCs (process.start, plugin.approve, daemon.shutdown) are blocked (403).
+    for forbidden in ["process.start", "plugin.approve", "plugin.mutate", "daemon.shutdown", "events.emit"] {
+        let f_body = json!({ "method": forbidden, "params": {} }).to_string();
+        let f_req = format!(
+            "POST /api/rpc HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer test-secret-token\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            f_body.len(),
+            f_body
+        );
+        let f_resp = raw_http(surface.addr, &f_req).await;
+        assert!(
+            f_resp.starts_with("HTTP/1.1 403 Forbidden"),
+            "expected 403 for {forbidden}, got: {f_resp}"
+        );
+    }
+
+    // 4g. Oversized Content-Length is rejected (413) before allocation.
+    let huge_req = "POST /api/rpc HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer test-secret-token\r\nContent-Length: 999999999\r\nConnection: close\r\n\r\n";
+    let huge_resp = raw_http(surface.addr, huge_req).await;
+    assert!(huge_resp.starts_with("HTTP/1.1 413 Payload Too Large"));
+
+    // 4h. Unknown /api/* path returns 404 (not SPA index.html).
+    let unknown_api = raw_http(
+        surface.addr,
+        "GET /api/ws?token=test-secret-token HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(unknown_api.starts_with("HTTP/1.1 404 Not Found"));
+
+    // 4i. SSE endpoint streams `command.completed` using spec's `?after=0` cursor.
+    let sse_req = "GET /api/events?after=0&topic=command.&max_events=1&token=test-secret-token HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
     let sse_resp = raw_http(surface.addr, sse_req).await;
     assert!(sse_resp.starts_with("HTTP/1.1 200 OK"));
     assert!(sse_resp.contains("text/event-stream"));

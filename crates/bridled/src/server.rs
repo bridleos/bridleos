@@ -9,7 +9,10 @@ use bridle_intel::{
     Embedder, HybridClassifier, LocalHashEmbedder, ModelRouter, NeedlePredictor,
     compact_recent_turns,
 };
-use bridle_plugin::{PluginManager, ProcessSupervisor, ProjectManifest, ReloadOutcome, plugin_contract};
+use bridle_plugin::{
+    Lockfile, PluginManager, PluginManifest, ProcessSupervisor, ProjectManifest, ReloadOutcome,
+    bundle_plugin_dir, plugin_contract, validate_plugin_id,
+};
 use bridle_rpc::{RpcRequest, RpcResponse};
 use bridle_store::{GlobalStore, ProjectStore};
 use serde_json::{Value, json};
@@ -25,6 +28,8 @@ struct SequencedEvent {
     seq: u64,
     topic: String,
     source: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    project_path: Option<String>,
     payload: Value,
 }
 
@@ -43,10 +48,16 @@ impl EventLog {
 
     async fn push(&self, ev: Event) -> SequencedEvent {
         let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
+        let project_path = ev
+            .payload
+            .get("project_path")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
         let item = SequencedEvent {
             seq,
             topic: ev.topic,
             source: ev.source,
+            project_path,
             payload: ev.payload,
         };
         let mut guard = self.events.write().await;
@@ -57,12 +68,25 @@ impl EventLog {
         item
     }
 
-    async fn list(&self, after_seq: u64, topic_prefix: &str, limit: usize) -> (Vec<SequencedEvent>, u64) {
+    async fn list(
+        &self,
+        after_seq: u64,
+        topic_prefix: &str,
+        project_filter: Option<&str>,
+        limit: usize,
+    ) -> (Vec<SequencedEvent>, u64) {
         let guard = self.events.read().await;
         let latest_seq = guard.back().map_or(0, |e| e.seq);
         let items = guard
             .iter()
-            .filter(|e| e.seq > after_seq && e.topic.starts_with(topic_prefix))
+            .filter(|e| {
+                e.seq > after_seq
+                    && e.topic.starts_with(topic_prefix)
+                    && match project_filter {
+                        Some(pf) => e.project_path.as_deref().is_none_or(|p| p == pf),
+                        None => true,
+                    }
+            })
             .take(limit)
             .cloned()
             .collect();
@@ -263,8 +287,23 @@ impl Daemon {
         let manager = PluginManager::new(project_ctx.clone(), store.clone());
         let supervisor = ProcessSupervisor::new(project_ctx.clone());
 
-        let mut results = Vec::new();
+        let lockfile_path = path.join(bridle_plugin::LOCKFILE_NAME);
+        let lockfile = if lockfile_path.is_file() {
+            Some(
+                Lockfile::load(&lockfile_path)
+                    .map_err(|e| (-32000, format!("invalid bridle.lock: {e}")))?,
+            )
+        } else {
+            None
+        };
+
+        // Resolve plugin dirs, validate IDs + lockfile digests, and sort in `provide` -> `inject` order.
+        let mut prepared: Vec<(&bridle_plugin::ProjectPluginRef, PathBuf, Option<PluginManifest>, Option<String>)> = Vec::new();
         for pref in manifest.plugins.iter().filter(|p| p.enabled) {
+            if let Err(err) = validate_plugin_id(&pref.id) {
+                prepared.push((pref, PathBuf::new(), None, Some(err.to_string())));
+                continue;
+            }
             let materialized = path.join(bridle_plugin::PLUGINS_DIR_NAME).join(&pref.id);
             let plugin_dir = if materialized.join("plugin.toml").is_file() {
                 materialized
@@ -273,6 +312,63 @@ impl Daemon {
             } else {
                 path.join(&pref.source)
             };
+
+            match PluginManifest::load_from_dir(&plugin_dir) {
+                Ok((pm, _)) => {
+                    if pm.plugin.id != pref.id {
+                        prepared.push((
+                            pref,
+                            plugin_dir,
+                            None,
+                            Some(format!(
+                                "manifest plugin.id '{}' does not match bridle.toml id '{}'",
+                                pm.plugin.id, pref.id
+                            )),
+                        ));
+                        continue;
+                    }
+                    if let Some(ref lf) = lockfile
+                        && let Some(locked) = lf.get(&pref.id)
+                    {
+                        match bundle_plugin_dir(&plugin_dir) {
+                            Ok((_, actual_hash)) if actual_hash != locked.sha256 => {
+                                prepared.push((
+                                    pref,
+                                    plugin_dir,
+                                    None,
+                                    Some(format!(
+                                        "lockfile hash mismatch for '{}': expected {}, got {}",
+                                        pref.id, locked.sha256, actual_hash
+                                    )),
+                                ));
+                                continue;
+                            }
+                            Err(err) => {
+                                prepared.push((pref, plugin_dir, None, Some(err.to_string())));
+                                continue;
+                            }
+                            _ => {}
+                        }
+                    }
+                    prepared.push((pref, plugin_dir, Some(pm), None));
+                }
+                Err(err) => prepared.push((pref, plugin_dir, None, Some(err.to_string()))),
+            }
+        }
+
+        // Stable topological sort: mount providers before their `inject` consumers.
+        let ordered = topo_sort_plugins(prepared);
+
+        let mut results = Vec::new();
+        for (pref, plugin_dir, _pm, pre_err) in ordered {
+            if let Some(err_msg) = pre_err {
+                results.push(json!({
+                    "plugin_id": pref.id,
+                    "status": "failed",
+                    "error": err_msg,
+                }));
+                continue;
+            }
             let role_override = (pref.role == PluginRole::Host).then_some(PluginRole::Host);
             match manager.mount_or_reload_with_role(&plugin_dir, role_override).await {
                 Ok(ReloadOutcome::Active {
@@ -438,12 +534,19 @@ impl Daemon {
             .get("topic_prefix")
             .and_then(Value::as_str)
             .unwrap_or("");
+        let project_filter = params
+            .get("project_path")
+            .or_else(|| params.get("path"))
+            .and_then(Value::as_str);
         let limit = params
             .get("limit")
             .and_then(Value::as_u64)
             .unwrap_or(100)
             .min(500) as usize;
-        let (events, latest_seq) = self.event_log.list(after_seq, topic_prefix, limit).await;
+        let (events, latest_seq) = self
+            .event_log
+            .list(after_seq, topic_prefix, project_filter, limit)
+            .await;
         Ok(json!({
             "events": events,
             "latest_seq": latest_seq,
@@ -452,12 +555,20 @@ impl Daemon {
 
     async fn handle_events_emit(&self, params: Value) -> Result<Value, (i64, String)> {
         let topic = require_str(&params, "topic")?;
-        let source = params
-            .get("source")
-            .and_then(Value::as_str)
-            .unwrap_or("rpc");
+        if topic.contains('\n') || topic.contains('\r') {
+            return Err((-32602, "event topic must not contain newlines".into()));
+        }
+        // Reserve kernel-owned topic prefixes so external callers cannot forge kernel events.
+        for reserved in ["plugin.", "command.", "daemon.", "agent."] {
+            if topic.starts_with(reserved) {
+                return Err((
+                    -32602,
+                    format!("topic '{topic}' uses reserved kernel prefix '{reserved}'"),
+                ));
+            }
+        }
         let payload = params.get("payload").cloned().unwrap_or_else(|| json!({}));
-        let ev = Event::new(topic, source, payload);
+        let ev = Event::new(topic, "rpc", payload);
         self.root_ctx.emit(ev);
         Ok(json!({ "emitted": true }))
     }
@@ -526,6 +637,7 @@ impl Daemon {
             "bridled",
             json!({
                 "project": proj.name,
+                "project_path": path.display().to_string(),
                 "command": command,
                 "outcome": outcome_label,
             }),
@@ -794,6 +906,72 @@ fn canonical_project_path(params: &Value) -> Result<PathBuf, (i64, String)> {
     let raw = require_str(params, "path")?;
     let p = PathBuf::from(raw);
     Ok(std::fs::canonicalize(&p).unwrap_or(p))
+}
+
+/// Stable topological sort placing service providers before their `inject` consumers.
+fn topo_sort_plugins<'a>(
+    items: Vec<(
+        &'a bridle_plugin::ProjectPluginRef,
+        PathBuf,
+        Option<PluginManifest>,
+        Option<String>,
+    )>,
+) -> Vec<(
+    &'a bridle_plugin::ProjectPluginRef,
+    PathBuf,
+    Option<PluginManifest>,
+    Option<String>,
+)> {
+    let n = items.len();
+    let mut provider_of: HashMap<String, usize> = HashMap::new();
+    for (idx, (_, _, pm, _)) in items.iter().enumerate() {
+        if let Some(m) = pm {
+            for svc in &m.runtime.provide {
+                provider_of.entry(svc.clone()).or_insert(idx);
+            }
+        }
+    }
+
+    let mut indegree = vec![0usize; n];
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (idx, (_, _, pm, _)) in items.iter().enumerate() {
+        if let Some(m) = pm {
+            for dep in &m.runtime.inject {
+                if let Some(&prov_idx) = provider_of.get(dep)
+                    && prov_idx != idx
+                {
+                    adj[prov_idx].push(idx);
+                    indegree[idx] += 1;
+                }
+            }
+        }
+    }
+
+    let mut ready: VecDeque<usize> = (0..n).filter(|&i| indegree[i] == 0).collect();
+    let mut order = Vec::with_capacity(n);
+    while let Some(u) = ready.pop_front() {
+        order.push(u);
+        for &v in &adj[u] {
+            indegree[v] -= 1;
+            if indegree[v] == 0 {
+                ready.push_back(v);
+            }
+        }
+    }
+    // Append any remaining cycle participants in original order.
+    if order.len() < n {
+        for i in 0..n {
+            if !order.contains(&i) {
+                order.push(i);
+            }
+        }
+    }
+
+    let mut slots: Vec<Option<_>> = items.into_iter().map(Some).collect();
+    order
+        .into_iter()
+        .filter_map(|i| slots[i].take())
+        .collect()
 }
 
 fn require_str<'a>(params: &'a Value, key: &str) -> Result<&'a str, (i64, String)> {

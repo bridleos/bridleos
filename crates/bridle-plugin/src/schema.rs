@@ -1,16 +1,111 @@
-//! Lightweight, offline-first JSON Schema validator for typed plugin `CommandSpec` arguments.
+//! Lightweight, fail-closed JSON Schema validator for typed plugin `CommandSpec` arguments.
 //!
 //! Supports the core JSON Schema subset needed for tool call validation without
 //! pulling in heavy external dependencies:
 //! `type`, `required`, `properties`, `additionalProperties`, `enum`, `items`,
 //! `minLength`, `maxLength`, `minimum`, `maximum`, `minItems`, `maxItems`.
+//!
+//! Unsupported keywords and unknown type names are rejected at manifest validation
+//! time so schemas never silently fail open.
 
 use serde_json::Value;
 
+const SUPPORTED_KEYWORDS: &[&str] = &[
+    "type",
+    "required",
+    "properties",
+    "additionalProperties",
+    "enum",
+    "items",
+    "minLength",
+    "maxLength",
+    "minimum",
+    "maximum",
+    "minItems",
+    "maxItems",
+    "description",
+    "title",
+    "default",
+];
+
+const SUPPORTED_TYPES: &[&str] = &[
+    "null", "boolean", "string", "array", "object", "number", "integer",
+];
+
+/// Validate that `schema` itself uses only supported JSON Schema constructs (fail-closed).
+pub fn validate_schema_definition(schema: &Value) -> Result<(), Vec<String>> {
+    let mut errors = Vec::new();
+    check_schema_at("$", schema, &mut errors);
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors)
+    }
+}
+
+fn check_schema_at(path: &str, schema: &Value, errors: &mut Vec<String>) {
+    if schema.is_boolean() {
+        return;
+    }
+    let Some(obj) = schema.as_object() else {
+        errors.push(format!(
+            "{path}: schema must be an object or boolean, got {}",
+            value_type_name(schema)
+        ));
+        return;
+    };
+
+    for key in obj.keys() {
+        if !SUPPORTED_KEYWORDS.contains(&key.as_str()) {
+            errors.push(format!("{path}: unsupported JSON Schema keyword '{key}'"));
+        }
+    }
+
+    if let Some(type_spec) = obj.get("type") {
+        match type_spec {
+            Value::String(s) => {
+                if !SUPPORTED_TYPES.contains(&s.as_str()) {
+                    errors.push(format!("{path}: unknown JSON Schema type '{s}'"));
+                }
+            }
+            Value::Array(arr) if !arr.is_empty() => {
+                for item in arr {
+                    match item.as_str() {
+                        Some(s) if SUPPORTED_TYPES.contains(&s) => {}
+                        _ => errors.push(format!("{path}: invalid type entry {item}")),
+                    }
+                }
+            }
+            _ => errors.push(format!("{path}: 'type' must be a string or non-empty array")),
+        }
+    }
+
+    if let Some(props) = obj.get("properties") {
+        if let Some(map) = props.as_object() {
+            for (k, v) in map {
+                check_schema_at(&format!("{path}.properties.{k}"), v, errors);
+            }
+        } else {
+            errors.push(format!("{path}: 'properties' must be an object"));
+        }
+    }
+
+    if let Some(items) = obj.get("items") {
+        check_schema_at(&format!("{path}.items"), items, errors);
+    }
+
+    if let Some(addl) = obj.get("additionalProperties")
+        && !addl.is_boolean()
+    {
+        check_schema_at(&format!("{path}.additionalProperties"), addl, errors);
+    }
+}
+
 /// Validate `instance` against a JSON Schema `schema`.
 ///
-/// Returns `Ok(())` if valid, or `Err(errors)` listing human-readable validation failures.
+/// Rejects unsupported schema constructs (fail-closed) before validating `instance`.
 pub fn validate_json_schema(schema: &Value, instance: &Value) -> Result<(), Vec<String>> {
+    validate_schema_definition(schema)?;
     let mut errors = Vec::new();
     validate_at("$", schema, instance, &mut errors);
     if errors.is_empty() {
@@ -154,7 +249,7 @@ fn matches_type(val: &Value, expected: &str) -> bool {
                 || val.is_u64()
                 || val.as_f64().is_some_and(|f| f.is_finite() && f.fract() == 0.0)
         }
-        _ => true,
+        _ => false,
     }
 }
 
@@ -198,5 +293,17 @@ mod tests {
         assert!(err.iter().any(|e| e.contains("missing required property 'line'")));
         assert!(err.iter().any(|e| e.contains("minLength")));
         assert!(err.iter().any(|e| e.contains("unexpected additional property 'extra'")));
+    }
+
+    #[test]
+    fn rejects_unsupported_keywords_and_unknown_types() {
+        let bad_kw = json!({ "type": "string", "pattern": "^[a-z]+$" });
+        assert!(validate_schema_definition(&bad_kw).is_err());
+
+        let bad_type = json!({ "type": "uuid" });
+        assert!(validate_schema_definition(&bad_type).is_err());
+
+        let non_obj = json!("not a schema");
+        assert!(validate_schema_definition(&non_obj).is_err());
     }
 }

@@ -125,11 +125,14 @@ enum Commands {
     Ui {
         #[arg(long, default_value = ".")]
         path: PathBuf,
-        #[arg(long, default_value_t = 7878)]
-        port: u16,
+        #[arg(long)]
+        port: Option<u16>,
         /// Optional static `dist/` directory (auto-resolved from `[surface.web].ui_plugin` if omitted).
         #[arg(long)]
         ui_dir: Option<PathBuf>,
+        /// Allow launching without an approved `api.service` host plugin mounted.
+        #[arg(long, default_value_t = false)]
+        standalone: bool,
         /// Open the surface URL automatically with xdg-open.
         #[arg(long, default_value_t = false)]
         open: bool,
@@ -358,6 +361,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     "bootstrap": report,
                     "mount": mount,
                 }));
+                let has_failures = mount
+                    .get("plugins")
+                    .and_then(Value::as_array)
+                    .is_some_and(|arr| {
+                        arr.iter()
+                            .any(|p| p.get("status").and_then(Value::as_str) != Some("active"))
+                    });
+                let missing_svcs = mount
+                    .get("missing_required_services")
+                    .and_then(Value::as_array)
+                    .is_some_and(|arr| !arr.is_empty());
+                if has_failures || missing_svcs {
+                    std::process::exit(1);
+                }
             }
         }
         Commands::Down { path } => {
@@ -702,18 +719,42 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             path,
             port,
             ui_dir,
+            standalone,
             open,
         } => {
             ensure_daemon_running(&socket, cli.no_autostart).await?;
+            let resolved_path = resolve_path(&path);
+
+            if !standalone {
+                let svcs = call_daemon(&socket, "service.list", json!({ "path": resolved_path }))
+                    .await?;
+                let has_api_service = svcs
+                    .get("services")
+                    .and_then(Value::as_array)
+                    .is_some_and(|arr| {
+                        arr.iter()
+                            .any(|s| s.get("service").and_then(Value::as_str) == Some("api.service"))
+                    });
+                if !has_api_service {
+                    return Err(
+                        "no active 'api.service' host plugin mounted (approve api-http-ws or pass --standalone)"
+                            .into(),
+                    );
+                }
+            }
+
+            let manifest_web = bridle_plugin::ProjectManifest::load_from_dir(&path)
+                .ok()
+                .and_then(|(m, _)| m.surface.web);
+
             let resolved_ui_dir = if ui_dir.is_some() {
                 ui_dir
-            } else if let Ok((manifest, _)) = bridle_plugin::ProjectManifest::load_from_dir(&path)
-                && let Some(web) = manifest.surface.web
-                && let Some(ui_plugin) = web.ui_plugin
+            } else if let Some(ref web) = manifest_web
+                && let Some(ref ui_plugin) = web.ui_plugin
                 && let Ok(res) = call_daemon(
                     &socket,
                     "plugin.assets_dir",
-                    json!({ "path": resolve_path(&path), "plugin_id": ui_plugin }),
+                    json!({ "path": resolved_path, "plugin_id": ui_plugin }),
                 )
                 .await
             {
@@ -722,11 +763,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 None
             };
 
+            let bind_addr = match port {
+                Some(p) => format!("127.0.0.1:{p}"),
+                None => manifest_web
+                    .as_ref()
+                    .map(|w| w.bind.clone())
+                    .unwrap_or_else(|| "127.0.0.1:0".into()),
+            };
+            let should_open = open || manifest_web.as_ref().is_some_and(|w| w.open_browser);
+
             let handle = bridle_surface::start_surface(bridle_surface::SurfaceConfig {
                 socket_path: socket,
                 project_path: path,
                 ui_dir: resolved_ui_dir,
-                bind_addr: format!("127.0.0.1:{port}"),
+                bind_addr,
+                allow_non_loopback: false,
                 auth_token: None,
             })
             .await?;
@@ -734,7 +785,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "BridleOS api.service running at {} (Ctrl+C to stop)",
                 handle.url
             );
-            if open {
+            if should_open {
                 let _ = std::process::Command::new("xdg-open").arg(&handle.url).spawn();
             }
             let _ = tokio::signal::ctrl_c().await;

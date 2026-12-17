@@ -15,11 +15,14 @@ use tracing::{info, warn};
 use crate::author::{ValidationReport, validate_plugin_dir};
 use crate::error::{PluginError, Result};
 use crate::manifest::{
-    CommandSpec, PluginManifest, RuntimeKind, bundle_plugin_dir, restore_plugin_files,
+    CommandSpec, PluginManifest, RuntimeKind, bundle_plugin_dir, resolve_safe_assets_dir,
+    restore_plugin_files, validate_relative_bundle_path,
 };
 use crate::mcp::McpStdioRuntime;
 use crate::runtime::{PluginInstance, PluginRuntime, StaticAssetsRuntime, StdioRpcRuntime};
 use crate::schema::validate_json_schema;
+
+const HOST_APPROVAL_KV_NS: &str = "__kernel_host_approval__";
 
 /// Default multi-runtime dispatcher supporting `rpc-stdio`, `mcp-stdio`, and `static-assets` plugins.
 #[derive(Default)]
@@ -183,33 +186,12 @@ impl PluginManager {
         let plugin_id = manifest.plugin.id.clone();
         let effective_role = manifest.effective_role(role_override);
 
-        // 0. Host-service privilege enforcement.
-        {
-            let services = self.provided_services.read().await;
-            for svc in &manifest.runtime.provide {
-                if is_privileged_host_service(svc) && effective_role != PluginRole::Host {
-                    return Err(PluginError::PrivilegedServiceViolation {
-                        service: svc.clone(),
-                        plugin_id: plugin_id.clone(),
-                        reason: "privileged host service requires role = \"host\"".into(),
-                    });
-                }
-                if let Some(existing) = services.get(svc)
-                    && existing.plugin_id != plugin_id
-                    && existing.role == PluginRole::Host
-                    && effective_role != PluginRole::Host
-                {
-                    return Err(PluginError::PrivilegedServiceViolation {
-                        service: svc.clone(),
-                        plugin_id: plugin_id.clone(),
-                        reason: format!(
-                            "project plugin cannot replace host service provided by '{}'",
-                            existing.plugin_id
-                        ),
-                    });
-                }
-            }
-        }
+        // Compute bundle + digest early so host approvals are bound to exact code + services.
+        let (files, hash) = bundle_plugin_dir(&dir)?;
+
+        // 0. Host-service privilege & duplicate command enforcement.
+        self.check_service_and_command_collisions(&plugin_id, effective_role, &manifest)
+            .await?;
 
         // 1. Check required `inject` services (kernel context OR active plugin providers).
         {
@@ -224,9 +206,37 @@ impl PluginManager {
         }
 
         // 2. Static consequence-tier check against persisted grants.
+        // For host plugins or privileged providers, approval is additionally bound to
+        // (bundle_hash, provided_services) so same-ID impersonation or new service claims
+        // always require fresh Tier 2 approval.
         let requested = manifest.effective_capabilities(role_override);
         let granted = self.store.list_grants(&plugin_id).await?;
-        match PolicyGate::evaluate(&requested, &granted) {
+        let is_host_gated =
+            effective_role == PluginRole::Host || manifest.provides_privileged_service();
+        let host_binding_valid = if is_host_gated {
+            self.host_approval_matches(&plugin_id, &hash, &manifest.runtime.provide)
+                .await?
+        } else {
+            true
+        };
+
+        let mut decision = PolicyGate::evaluate(&requested, &granted);
+        if is_host_gated && !host_binding_valid {
+            match &mut decision {
+                PolicyDecision::RequiresApproval { pending } => {
+                    if !pending.contains(&Capability::ServiceProvideHost) {
+                        pending.push(Capability::ServiceProvideHost);
+                    }
+                }
+                _ => {
+                    decision = PolicyDecision::RequiresApproval {
+                        pending: vec![Capability::ServiceProvideHost],
+                    };
+                }
+            }
+        }
+
+        match decision {
             PolicyDecision::AutoApply => {}
             PolicyDecision::AutoApplySandboxed { audited } => {
                 self.store
@@ -267,7 +277,6 @@ impl PluginManager {
         }
 
         // 4. Snapshot the validated plugin bundle into libSQL for instant rollback.
-        let (files, hash) = bundle_plugin_dir(&dir)?;
         let snapshot_id = self
             .store
             .save_snapshot(
@@ -288,9 +297,25 @@ impl PluginManager {
             let _ = cleanup_instance.shutdown().await;
         })?;
 
-        // Register provided services and attach cleanup disposer guarded by fiber_id.
+        // Register provided services under write lock (rechecking collisions to eliminate TOCTOU).
         if !manifest.runtime.provide.is_empty() {
             let mut services = self.provided_services.write().await;
+            for svc in &manifest.runtime.provide {
+                if let Some(existing) = services.get(svc)
+                    && existing.plugin_id != plugin_id
+                    && existing.role == PluginRole::Host
+                {
+                    let _ = instance.shutdown().await;
+                    return Err(PluginError::PrivilegedServiceViolation {
+                        service: svc.clone(),
+                        plugin_id: plugin_id.clone(),
+                        reason: format!(
+                            "cannot replace active host service provided by '{}'",
+                            existing.plugin_id
+                        ),
+                    });
+                }
+            }
             for svc in &manifest.runtime.provide {
                 services.insert(
                     svc.clone(),
@@ -374,6 +399,78 @@ impl PluginManager {
         self.mount_or_reload_with_role(dir, role_override).await
     }
 
+    async fn check_service_and_command_collisions(
+        &self,
+        plugin_id: &str,
+        effective_role: PluginRole,
+        manifest: &PluginManifest,
+    ) -> Result<()> {
+        let services = self.provided_services.read().await;
+        for svc in &manifest.runtime.provide {
+            if is_privileged_host_service(svc) && effective_role != PluginRole::Host {
+                return Err(PluginError::PrivilegedServiceViolation {
+                    service: svc.clone(),
+                    plugin_id: plugin_id.to_string(),
+                    reason: "privileged host service requires role = \"host\"".into(),
+                });
+            }
+            if let Some(existing) = services.get(svc)
+                && existing.plugin_id != plugin_id
+                && existing.role == PluginRole::Host
+            {
+                return Err(PluginError::PrivilegedServiceViolation {
+                    service: svc.clone(),
+                    plugin_id: plugin_id.to_string(),
+                    reason: format!(
+                        "cannot replace active host service provided by '{}'",
+                        existing.plugin_id
+                    ),
+                });
+            }
+        }
+        drop(services);
+
+        let active = self.active.read().await;
+        for cmd in &manifest.commands {
+            for (other_id, other) in active.iter() {
+                if other_id != plugin_id
+                    && other.manifest.commands.iter().any(|c| c.name == cmd.name)
+                {
+                    return Err(PluginError::DuplicateCommand {
+                        command: cmd.name.clone(),
+                        existing_plugin: other_id.clone(),
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn host_approval_matches(
+        &self,
+        plugin_id: &str,
+        bundle_hash: &str,
+        provided_services: &[String],
+    ) -> Result<bool> {
+        let Some(val) = self.store.kv_get(HOST_APPROVAL_KV_NS, plugin_id).await? else {
+            return Ok(false);
+        };
+        let saved_hash = val.get("hash").and_then(Value::as_str).unwrap_or("");
+        let mut expected_services = provided_services.to_vec();
+        expected_services.sort();
+        let saved_services: Vec<String> = val
+            .get("services")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(ToOwned::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        Ok(saved_hash == bundle_hash && saved_services == expected_services)
+    }
+
     /// Persist user approval for Tier 2 capabilities and immediately mount/reload the plugin.
     pub async fn approve(
         &self,
@@ -386,6 +483,33 @@ impl PluginManager {
                 .grant_capability(plugin_id, cap, granted_by)
                 .await?;
         }
+        if caps.contains(&Capability::ServiceProvideHost) {
+            let pending_dir = {
+                let pending = self.pending_dirs.read().await;
+                if let Some(entry) = pending.get(plugin_id) {
+                    Some(entry.dir.clone())
+                } else {
+                    self.active
+                        .read()
+                        .await
+                        .get(plugin_id)
+                        .map(|p| p.dir.clone())
+                }
+            };
+            if let Some(dir) = pending_dir {
+                let (manifest, _) = PluginManifest::load_from_dir(&dir)?;
+                let (_, hash) = bundle_plugin_dir(&dir)?;
+                let mut svcs = manifest.runtime.provide.clone();
+                svcs.sort();
+                self.store
+                    .kv_set(
+                        HOST_APPROVAL_KV_NS,
+                        plugin_id,
+                        &json!({ "hash": hash, "services": svcs }),
+                    )
+                    .await?;
+            }
+        }
         self.store
             .record_audit(
                 granted_by,
@@ -397,13 +521,14 @@ impl PluginManager {
         self.reload(plugin_id).await
     }
 
-    /// Restore the immediately preceding snapshot from `libSQL` and hot-swap back to it.
+    /// Restore the immediately preceding snapshot from `libSQL` and hot-swap back to it,
+    /// preserving the plugin's effective role.
     pub async fn rollback(&self, plugin_id: &str) -> Result<ReloadOutcome> {
-        let dir = {
+        let (dir, role) = {
             let active = self.active.read().await;
             active
                 .get(plugin_id)
-                .map(|p| p.dir.clone())
+                .map(|p| (p.dir.clone(), p.role))
                 .ok_or_else(|| PluginError::NotFound(format!("active plugin '{plugin_id}'")))?
         };
 
@@ -417,7 +542,8 @@ impl PluginManager {
 
         warn!(plugin = %plugin_id, target_version = %prev.version, snapshot_id = prev.id, "rolling back plugin");
         restore_plugin_files(&dir, &prev.files)?;
-        self.mount_or_reload(dir).await
+        let role_override = (role == PluginRole::Host).then_some(PluginRole::Host);
+        self.mount_or_reload_with_role(dir, role_override).await
     }
 
     /// Execute a command exposed by any currently active plugin, validating arguments
@@ -509,15 +635,14 @@ impl PluginManager {
         out
     }
 
-    /// Resolve the on-disk static assets directory for an active `static-assets` plugin.
+    /// Resolve the safe, canonicalized static assets directory for an active `static-assets` plugin.
     pub async fn assets_dir_for(&self, plugin_id: &str) -> Option<PathBuf> {
         let active = self.active.read().await;
         let p = active.get(plugin_id)?;
         if p.manifest.runtime.kind != RuntimeKind::StaticAssets {
             return None;
         }
-        let rel = p.manifest.runtime.assets_dir.as_deref().unwrap_or("./dist");
-        Some(p.dir.join(rel))
+        resolve_safe_assets_dir(&p.dir, p.manifest.runtime.assets_dir.as_deref()).ok()
     }
 
     /// Inspect an active plugin's files, grants, and latest snapshot (used by agents before mutating).
@@ -557,13 +682,27 @@ impl PluginManager {
         plugin_id: &str,
         patches: BTreeMap<String, String>,
     ) -> Result<MutationOutcome> {
-        let dir = {
+        let (dir, role) = {
             let active = self.active.read().await;
             active
                 .get(plugin_id)
-                .map(|p| p.dir.clone())
+                .map(|p| (p.dir.clone(), p.role))
                 .ok_or_else(|| PluginError::NotFound(format!("active plugin '{plugin_id}'")))?
         };
+
+        // Spec §6: autonomous mutation of `role = "host"` plugins is forbidden.
+        if role == PluginRole::Host {
+            return Err(PluginError::PrivilegedServiceViolation {
+                service: "plugin.mutate".into(),
+                plugin_id: plugin_id.to_string(),
+                reason: "host plugins cannot be mutated via plugin.mutate".into(),
+            });
+        }
+
+        // Validate every patch path BEFORE touching staging or live directories.
+        for rel in patches.keys() {
+            validate_relative_bundle_path(rel)?;
+        }
 
         // 1. Copy current plugin files + apply patches into an isolated temp staging directory.
         let (mut staged_files, _) = bundle_plugin_dir(&dir)?;
@@ -574,14 +713,41 @@ impl PluginManager {
         let staging = tempfile::tempdir()?;
         restore_plugin_files(staging.path(), &staged_files)?;
 
-        // 2. Dry-run validate (manifest parse + PolicyGate + init + ping).
+        // 2. Check privilege, collision, and inject rules BEFORE writing live files.
+        let (staged_manifest, _) = PluginManifest::load_from_dir(staging.path())?;
+        if staged_manifest.plugin.id != plugin_id {
+            return Err(PluginError::InvalidManifest {
+                plugin_id: plugin_id.to_string(),
+                reason: format!(
+                    "mutation cannot rename plugin.id from '{plugin_id}' to '{}'",
+                    staged_manifest.plugin.id
+                ),
+            });
+        }
+        let staged_role = staged_manifest.effective_role(None);
+        if staged_role == PluginRole::Host || staged_manifest.provides_privileged_service() {
+            return Err(PluginError::PrivilegedServiceViolation {
+                service: staged_manifest
+                    .runtime
+                    .provide
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| "host".into()),
+                plugin_id: plugin_id.to_string(),
+                reason: "plugin.mutate cannot promote a plugin to host role or claim privileged services".into(),
+            });
+        }
+        self.check_service_and_command_collisions(plugin_id, staged_role, &staged_manifest)
+            .await?;
+
+        // 3. Dry-run validate (manifest parse + PolicyGate + init + ping for auto-approved).
         let granted = self.store.list_grants(plugin_id).await?;
         let report = validate_plugin_dir(staging.path(), &granted).await;
         if !report.valid {
             return Ok(MutationOutcome::ValidationFailed { report });
         }
 
-        // 3. Apply validated files to the real plugin directory and run blue/green reload.
+        // 4. Apply validated files to the real plugin directory and run blue/green reload.
         restore_plugin_files(&dir, &staged_files)?;
         match self.reload(plugin_id).await? {
             ReloadOutcome::Active {

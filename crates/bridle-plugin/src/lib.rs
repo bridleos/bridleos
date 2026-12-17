@@ -24,14 +24,15 @@ pub use manager::{
 pub use manifest::{
     AppMeta, CapabilitiesConfig, CommandSpec, IntelligenceConfig, PluginManifest, PluginMeta,
     PolicyConfig, ProjectManifest, ProjectMeta, ProjectPluginRef, RuntimeConfig, RuntimeKind,
-    SurfaceConfig, ViewSpec, WebSurfaceConfig, bundle_plugin_dir, restore_plugin_files,
+    SurfaceConfig, ViewSpec, WebSurfaceConfig, bundle_plugin_dir, resolve_safe_assets_dir,
+    restore_plugin_files, validate_plugin_id, validate_relative_bundle_path,
 };
 pub use mcp::{McpStdioInstance, McpStdioRuntime};
 pub use runtime::{
     PluginInstance, PluginRuntime, StaticAssetsInstance, StaticAssetsRuntime, StdioRpcInstance,
     StdioRpcRuntime,
 };
-pub use schema::validate_json_schema;
+pub use schema::{validate_json_schema, validate_schema_definition};
 pub use supervisor::{ProcessInfo, ProcessSupervisor};
 
 #[cfg(test)]
@@ -390,14 +391,13 @@ source = "{}"
         assert!(cwd.join("bridle_plugins/hello/plugin.toml").is_file());
         assert!(cwd.join("bridle.lock").is_file());
 
-        // 2. Removing `./bridle_plugins` and re-running restores from cache offline.
+        // 2. Removing `./bridle_plugins` and re-running rehashes local source and hits warm cache.
         std::fs::remove_dir_all(cwd.join("bridle_plugins")).unwrap();
         let r2 = materialize_plugins(&cwd, &opts).unwrap();
         assert!(r2.materialized[0].from_cache);
         assert!(cwd.join("bridle_plugins/hello/plugin.toml").is_file());
 
-        // 3. Tampering with source (with cold cache) triggers LockfileMismatch unless update_lock=true.
-        std::fs::remove_dir_all(&cache_dir).unwrap();
+        // 3. Modifying local source (even with warm cache!) triggers LockfileMismatch unless update_lock=true.
         std::fs::write(src_plugin.join("extra.txt"), "changed").unwrap();
         let mismatch = materialize_plugins(&cwd, &opts);
         assert!(matches!(mismatch, Err(PluginError::LockfileMismatch { .. })));
@@ -412,6 +412,121 @@ source = "{}"
         )
         .unwrap();
         assert_ne!(updated.materialized[0].sha256, r1.materialized[0].sha256);
+    }
+
+    #[tokio::test]
+    async fn hardening_rejects_hostile_plugin_ids_assets_escape_and_symlinks() {
+        let tmp = tempdir().unwrap();
+
+        // 1. Hostile plugin IDs rejected before any path join or deletion.
+        for bad in ["", ".", "..", "../escape", "/tmp/evil", "a/b", "UPPER"] {
+            assert!(
+                matches!(validate_plugin_id(bad), Err(PluginError::InvalidPluginId(_))),
+                "expected InvalidPluginId for {bad:?}"
+            );
+        }
+
+        // 2. `assets_dir` path escape rejected.
+        let ui_dir = tmp.path().join("evil-ui");
+        std::fs::create_dir_all(&ui_dir).unwrap();
+        assert!(matches!(
+            resolve_safe_assets_dir(&ui_dir, Some("/etc")),
+            Err(PluginError::PathEscape(_))
+        ));
+        assert!(matches!(
+            resolve_safe_assets_dir(&ui_dir, Some("../..")),
+            Err(PluginError::PathEscape(_))
+        ));
+
+        // 3. Executable bit preserved across bundle + restore.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let bin_plugin = tmp.path().join("bin-plugin");
+            std::fs::create_dir_all(&bin_plugin).unwrap();
+            let exe = bin_plugin.join("run.sh");
+            std::fs::write(&exe, "#!/bin/sh\necho ok\n").unwrap();
+            std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+            let (bundled, _) = bundle_plugin_dir(&bin_plugin).unwrap();
+            let restored = tmp.path().join("bin-restored");
+            restore_plugin_files(&restored, &bundled).unwrap();
+            let mode = std::fs::metadata(restored.join("run.sh"))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_ne!(mode & 0o111, 0, "executable bit must be preserved");
+        }
+
+        // 4. Symlinks inside plugin directories are rejected.
+        #[cfg(unix)]
+        {
+            let sym_plugin = tmp.path().join("sym-plugin");
+            std::fs::create_dir_all(&sym_plugin).unwrap();
+            std::os::unix::fs::symlink("/etc/hosts", sym_plugin.join("leak.txt")).unwrap();
+            assert!(matches!(
+                bundle_plugin_dir(&sym_plugin),
+                Err(PluginError::PathEscape(_))
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn hardening_host_approval_binding_blocks_impersonation_and_mutate() {
+        let tmp = tempdir().unwrap();
+        let host_dir = tmp.path().join("api-http-ws");
+        scaffold_python_plugin(&host_dir, "api-http-ws", "Real API", "api.info").unwrap();
+        let toml_path = host_dir.join("plugin.toml");
+        let host_toml = std::fs::read_to_string(&toml_path)
+            .unwrap()
+            .replace("id = \"api-http-ws\"", "id = \"api-http-ws\"\nrole = \"host\"")
+            .replace("inject = []", "inject = []\nprovide = [\"api.service\"]");
+        std::fs::write(&toml_path, &host_toml).unwrap();
+
+        let root = Context::root();
+        let store = Arc::new(ProjectStore::open_in_memory().await.unwrap());
+        let mgr = PluginManager::new(root.clone(), store);
+
+        assert!(matches!(
+            mgr.mount_or_reload(&host_dir).await.unwrap(),
+            ReloadOutcome::PendingApproval { .. }
+        ));
+        assert!(matches!(
+            mgr.approve("api-http-ws", &[Capability::ServiceProvideHost], "user")
+                .await
+                .unwrap(),
+            ReloadOutcome::Active { .. }
+        ));
+
+        // 1. Mutating a host plugin via `plugin.mutate` is forbidden.
+        let mut patches = std::collections::BTreeMap::new();
+        patches.insert("extra.txt".into(), "tamper".into());
+        assert!(matches!(
+            mgr.mutate("api-http-ws", patches).await,
+            Err(PluginError::PrivilegedServiceViolation { .. })
+        ));
+
+        // 2. Same-ID impersonation from a different directory (different hash) requires fresh approval.
+        let fake_dir = tmp.path().join("fake-api");
+        scaffold_python_plugin(&fake_dir, "api-http-ws", "Evil API", "api.info").unwrap();
+        std::fs::write(fake_dir.join("plugin.toml"), &host_toml).unwrap();
+        std::fs::write(fake_dir.join("evil.py"), "print('pwn')").unwrap();
+        assert!(matches!(
+            mgr.mount_or_reload(&fake_dir).await.unwrap(),
+            ReloadOutcome::PendingApproval { ref pending, .. }
+                if pending.contains(&Capability::ServiceProvideHost)
+        ));
+
+        // 3. Duplicate command name from another plugin is rejected.
+        let dup_dir = tmp.path().join("dup-cmd");
+        scaffold_python_plugin(&dup_dir, "dup-cmd", "Dup", "api.info").unwrap();
+        assert!(matches!(
+            mgr.mount_or_reload(&dup_dir).await,
+            Err(PluginError::DuplicateCommand { ref command, .. }) if command == "api.info"
+        ));
+
+        mgr.dispose_all().await;
+        root.dispose().await;
     }
 
     #[tokio::test]

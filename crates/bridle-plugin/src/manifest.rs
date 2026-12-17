@@ -1,14 +1,69 @@
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Component, Path, PathBuf};
 
 use bridle_core::{Capability, CapabilitySet, PluginRole, is_privileged_host_service};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
+use crate::error::{PluginError, Result};
+use crate::schema::validate_schema_definition;
+
+const EXEC_SNAPSHOT_PREFIX: &str = "__bridle_exec__:";
 const BINARY_SNAPSHOT_PREFIX: &str = "__bridle_base64__:";
 
-use crate::error::Result;
+/// Validate a plugin identifier slug (`^[a-z0-9][a-z0-9._-]{0,63}$`, no `..`).
+///
+/// Prevents path traversal and arbitrary directory deletion when joining plugin IDs
+/// onto `./bridle_plugins/` or cache directories.
+pub fn validate_plugin_id(id: &str) -> Result<()> {
+    if id.is_empty() || id.len() > 64 || id == "." || id == ".." || id.contains("..") {
+        return Err(PluginError::InvalidPluginId(id.to_string()));
+    }
+    let bytes = id.as_bytes();
+    if !bytes[0].is_ascii_lowercase() && !bytes[0].is_ascii_digit() {
+        return Err(PluginError::InvalidPluginId(id.to_string()));
+    }
+    if !bytes
+        .iter()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(PluginError::InvalidPluginId(id.to_string()));
+    }
+    Ok(())
+}
+
+/// Safely resolve `assets_dir` inside `plugin_dir`, rejecting absolute paths, `..`,
+/// and escaping symlinks.
+pub fn resolve_safe_assets_dir(plugin_dir: &Path, assets_dir: Option<&str>) -> Result<PathBuf> {
+    let rel = assets_dir.unwrap_or("./dist");
+    let rel_path = Path::new(rel);
+    if rel_path.is_absolute()
+        || rel_path
+            .components()
+            .any(|c| matches!(c, Component::ParentDir | Component::RootDir | Component::Prefix(_)))
+    {
+        return Err(PluginError::PathEscape(format!(
+            "assets_dir '{rel}' must be a relative path inside the plugin directory"
+        )));
+    }
+    let canonical_root = std::fs::canonicalize(plugin_dir)?;
+    let candidate = canonical_root.join(rel_path);
+    let canonical_target = std::fs::canonicalize(&candidate).map_err(|e| {
+        PluginError::PathEscape(format!(
+            "assets_dir '{}' cannot be resolved: {e}",
+            candidate.display()
+        ))
+    })?;
+    if !canonical_target.starts_with(&canonical_root) || !canonical_target.is_dir() {
+        return Err(PluginError::PathEscape(format!(
+            "assets_dir '{rel}' escapes plugin directory or is not a directory"
+        )));
+    }
+    Ok(canonical_target)
+}
 
 /// Project- or App-level manifest (`./bridle.toml` or `.bridle/bridle.toml`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -252,7 +307,61 @@ pub struct ViewSpec {
 
 impl PluginManifest {
     pub fn parse_str(content: &str) -> Result<Self> {
-        Ok(toml::from_str(content)?)
+        let manifest: Self = toml::from_str(content)?;
+        manifest.validate_static()?;
+        Ok(manifest)
+    }
+
+    /// Perform static manifest checks (plugin ID slug, runtime consistency, fail-closed schemas).
+    pub fn validate_static(&self) -> Result<()> {
+        validate_plugin_id(&self.plugin.id)?;
+        match self.runtime.kind {
+            RuntimeKind::RpcStdio | RuntimeKind::McpStdio => {
+                if self.runtime.entrypoint.trim().is_empty() {
+                    return Err(PluginError::InvalidManifest {
+                        plugin_id: self.plugin.id.clone(),
+                        reason: "stdio plugin requires a non-empty runtime.entrypoint".into(),
+                    });
+                }
+            }
+            RuntimeKind::StaticAssets => {
+                if !self.commands.is_empty() || !self.runtime.provide.is_empty() {
+                    return Err(PluginError::InvalidManifest {
+                        plugin_id: self.plugin.id.clone(),
+                        reason: "static-assets plugin cannot declare commands or provide services"
+                            .into(),
+                    });
+                }
+            }
+            RuntimeKind::Wasm => {}
+        }
+        for cmd in &self.commands {
+            if let Some(schema) = &cmd.input_schema
+                && let Err(errs) = validate_schema_definition(schema)
+            {
+                return Err(PluginError::InvalidManifest {
+                    plugin_id: self.plugin.id.clone(),
+                    reason: format!(
+                        "invalid input_schema for command '{}': {}",
+                        cmd.name,
+                        errs.join("; ")
+                    ),
+                });
+            }
+            if let Some(schema) = &cmd.output_schema
+                && let Err(errs) = validate_schema_definition(schema)
+            {
+                return Err(PluginError::InvalidManifest {
+                    plugin_id: self.plugin.id.clone(),
+                    reason: format!(
+                        "invalid output_schema for command '{}': {}",
+                        cmd.name,
+                        errs.join("; ")
+                    ),
+                });
+            }
+        }
+        Ok(())
     }
 
     pub fn load_from_dir(dir: impl AsRef<Path>) -> Result<(Self, String)> {
@@ -302,28 +411,40 @@ impl PluginManifest {
     }
 }
 
-/// Captures all files (UTF-8 text and binary assets) in a plugin directory and computes
-/// a deterministic SHA-256 hash over raw file bytes.
+/// Captures all files (UTF-8 text and binary assets) in a plugin directory, preserves
+/// executable mode bits, rejects symlinks, and computes a length-prefixed SHA-256 hash.
 pub fn bundle_plugin_dir(dir: impl AsRef<Path>) -> Result<(BTreeMap<String, String>, String)> {
     let root = dir.as_ref();
-    let mut raw_files = BTreeMap::new();
+    let mut raw_files: BTreeMap<String, (Vec<u8>, bool)> = BTreeMap::new();
     collect_files(root, root, &mut raw_files)?;
 
     let mut hasher = Sha256::new();
     let mut encoded = BTreeMap::new();
-    for (rel, bytes) in raw_files {
+    for (rel, (bytes, is_exec)) in raw_files {
+        // Length-prefixed digest prevents NUL-boundary collision forgery.
+        hasher.update((rel.len() as u64).to_le_bytes());
         hasher.update(rel.as_bytes());
-        hasher.update([0u8]);
+        hasher.update([u8::from(is_exec)]);
+        hasher.update((bytes.len() as u64).to_le_bytes());
         hasher.update(&bytes);
-        hasher.update([0u8]);
 
-        let value = match String::from_utf8(bytes) {
-            Ok(text) if !text.starts_with(BINARY_SNAPSHOT_PREFIX) => text,
+        let body = match String::from_utf8(bytes) {
+            Ok(text)
+                if !text.starts_with(BINARY_SNAPSHOT_PREFIX)
+                    && !text.starts_with(EXEC_SNAPSHOT_PREFIX) =>
+            {
+                text
+            }
             Ok(text) => format!("{BINARY_SNAPSHOT_PREFIX}{}", encode_base64(text.as_bytes())),
             Err(err) => {
                 let raw = err.into_bytes();
                 format!("{BINARY_SNAPSHOT_PREFIX}{}", encode_base64(&raw))
             }
+        };
+        let value = if is_exec {
+            format!("{EXEC_SNAPSHOT_PREFIX}{body}")
+        } else {
+            body
         };
         encoded.insert(rel, value);
     }
@@ -331,50 +452,99 @@ pub fn bundle_plugin_dir(dir: impl AsRef<Path>) -> Result<(BTreeMap<String, Stri
     Ok((encoded, hash))
 }
 
-fn collect_files(root: &Path, current: &Path, out: &mut BTreeMap<String, Vec<u8>>) -> Result<()> {
-    let mut entries: Vec<PathBuf> = std::fs::read_dir(current)?
-        .filter_map(|e| e.ok().map(|e| e.path()))
+fn collect_files(
+    root: &Path,
+    current: &Path,
+    out: &mut BTreeMap<String, (Vec<u8>, bool)>,
+) -> Result<()> {
+    let mut entries: Vec<std::fs::DirEntry> = std::fs::read_dir(current)?
+        .filter_map(|e| e.ok())
         .collect();
-    entries.sort();
+    entries.sort_by_key(|e| e.path());
 
-    for path in entries {
-        if path.is_dir() {
+    for entry in entries {
+        let ftype = entry.file_type()?;
+        let path = entry.path();
+        if ftype.is_symlink() {
+            return Err(PluginError::PathEscape(format!(
+                "symlinks are forbidden in plugin directories: {}",
+                path.display()
+            )));
+        }
+        if ftype.is_dir() {
             let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
             if name.starts_with('.') || name == "__pycache__" || name == "target" {
                 continue;
             }
             collect_files(root, &path, out)?;
-        } else if path.is_file() {
+        } else if ftype.is_file() {
             let rel = path
                 .strip_prefix(root)
                 .unwrap_or(&path)
                 .to_string_lossy()
                 .replace('\\', "/");
             let bytes = std::fs::read(&path)?;
-            out.insert(rel, bytes);
+            #[cfg(unix)]
+            let is_exec = std::fs::metadata(&path)?.permissions().mode() & 0o111 != 0;
+            #[cfg(not(unix))]
+            let is_exec = false;
+            out.insert(rel, (bytes, is_exec));
         }
     }
     Ok(())
 }
 
-/// Restores a snapshot's files (both UTF-8 text and base64-encoded binary assets) into `dir`,
-/// ensuring parent directories exist.
+/// Validate a relative snapshot file key (rejects absolute paths and `..`).
+pub fn validate_relative_bundle_path(rel: &str) -> Result<()> {
+    let p = Path::new(rel);
+    if rel.is_empty()
+        || p.is_absolute()
+        || p.components()
+            .any(|c| !matches!(c, Component::Normal(_)))
+    {
+        return Err(PluginError::PathEscape(format!(
+            "invalid relative file path in plugin bundle: '{rel}'"
+        )));
+    }
+    Ok(())
+}
+
+/// Restores a snapshot's files (both UTF-8 text and base64-encoded binary assets) into `dir`
+/// atomically via temp-file + rename (avoiding `ETXTBSY` on running binaries) and restores
+/// executable mode bits.
 pub fn restore_plugin_files(dir: impl AsRef<Path>, files: &BTreeMap<String, String>) -> Result<()> {
     let root = dir.as_ref();
     std::fs::create_dir_all(root)?;
     for (rel, content) in files {
+        validate_relative_bundle_path(rel)?;
         let dest = root.join(rel);
         if let Some(parent) = dest.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        if let Some(b64) = content.strip_prefix(BINARY_SNAPSHOT_PREFIX) {
-            let bytes = decode_base64(b64).map_err(|msg| {
+        let (is_exec, rest) = match content.strip_prefix(EXEC_SNAPSHOT_PREFIX) {
+            Some(r) => (true, r),
+            None => (false, content.as_str()),
+        };
+        let bytes = if let Some(b64) = rest.strip_prefix(BINARY_SNAPSHOT_PREFIX) {
+            decode_base64(b64).map_err(|msg| {
                 std::io::Error::new(std::io::ErrorKind::InvalidData, msg)
-            })?;
-            std::fs::write(&dest, bytes)?;
+            })?
         } else {
-            std::fs::write(&dest, content)?;
+            rest.as_bytes().to_vec()
+        };
+
+        // Write to sibling temp file and rename atomically to avoid ETXTBSY / partial writes.
+        let file_name = dest
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("file");
+        let tmp_path = dest.with_file_name(format!(".{file_name}.bridle-tmp"));
+        std::fs::write(&tmp_path, &bytes)?;
+        #[cfg(unix)]
+        if is_exec {
+            std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o755))?;
         }
+        std::fs::rename(&tmp_path, &dest)?;
     }
     Ok(())
 }

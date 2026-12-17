@@ -1,28 +1,55 @@
 //! `bridle-surface`: Local HTTP + SSE `api.service` gateway for BridleOS static webapps.
 //!
 //! Serves pre-built static `dist/` bundles (from `kind = "static-assets"` UI plugins),
-//! proxies JSON-RPC calls (`POST /api/rpc`) to `bridled`'s Unix domain socket, and
-//! streams live daemon events over Server-Sent Events (`GET /api/events?after_seq=...`).
+//! proxies allowlisted, project-pinned JSON-RPC calls (`POST /api/rpc`) to `bridled`'s
+//! Unix domain socket, and streams project-scoped daemon events over Server-Sent Events
+//! (`GET /api/events?after=...`).
 //!
-//! All `/api/*` endpoints enforce a per-session loopback bearer token and `Origin`
-//! allowlist to prevent cross-site localhost attacks.
+//! Security properties:
+//! - CSPRNG per-session bearer token (from `/dev/urandom`).
+//! - Loopback-only bind by default (`allow_non_loopback` must be explicitly enabled).
+//! - `Origin` allowlist + bearer token enforced BEFORE reading request bodies.
+//! - Header size (16 KiB) and body size (1 MiB) strictly capped.
+//! - Strict `/api/rpc` method allowlist + unconditional `params.path` pinning to the
+//!   gateway's mounted project (blocks `process.start`, `plugin.approve`, `plugin.mutate`,
+//!   `daemon.shutdown`, `events.emit`, and cross-project calls).
 
 use std::collections::HashMap;
+use std::io::Read;
 use std::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use bridle_rpc::call_daemon;
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use tracing::{info, warn};
 
-static TOKEN_COUNTER: AtomicU64 = AtomicU64::new(1);
+const MAX_HEADER_BYTES: usize = 16 * 1024;
+const MAX_BODY_BYTES: usize = 1024 * 1024;
+const SSE_HEARTBEAT_TICKS: u32 = 50; // ~4s at 80ms poll interval
+
+/// RPC methods safe for a browser UI bundle to invoke through `/api/rpc`.
+///
+/// Privileged/mutating daemon methods (`process.start`, `plugin.approve`, `plugin.mutate`,
+/// `plugin.reload`, `plugin.rollback`, `project.mount`, `project.unmount`, `daemon.shutdown`,
+/// `events.emit`) are explicitly excluded so a `ui.view`-only bundle cannot escalate privileges.
+pub const ALLOWED_WEB_RPC_METHODS: &[&str] = &[
+    "daemon.status",
+    "plugin.list",
+    "command.list",
+    "command.run",
+    "service.list",
+    "events.list",
+    "memory.search",
+    "rhythm.summary",
+    "trace.predict",
+    "intel.route",
+    "process.list",
+];
 
 const FALLBACK_HTML: &str = r#"<!doctype html>
 <html lang="en">
@@ -60,9 +87,11 @@ pub struct SurfaceConfig {
     pub project_path: PathBuf,
     /// Pre-built static `dist/` directory (e.g. from a `static-assets` UI plugin).
     pub ui_dir: Option<PathBuf>,
-    /// Loopback bind address (e.g. `"127.0.0.1:0"` or `"127.0.0.1:7878"`).
+    /// Bind address (default `"127.0.0.1:0"`). Non-loopback binds require `allow_non_loopback = true`.
     pub bind_addr: String,
-    /// Optional explicit bearer token; generated automatically if `None`.
+    /// Must be `true` (corresponding to `net.listen.any`) to bind a non-loopback address.
+    pub allow_non_loopback: bool,
+    /// Optional explicit bearer token; CSPRNG-generated if `None`.
     pub auth_token: Option<String>,
 }
 
@@ -90,26 +119,35 @@ struct GatewayState {
     shutdown_rx: watch::Receiver<bool>,
 }
 
-/// Generate a per-session 32-hex-char bearer token.
-pub fn generate_session_token() -> String {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    let pid = std::process::id();
-    let seq = TOKEN_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let mut hasher = Sha256::new();
-    hasher.update(nanos.to_le_bytes());
-    hasher.update(pid.to_le_bytes());
-    hasher.update(seq.to_le_bytes());
-    let digest = format!("{:x}", hasher.finalize());
-    digest[..32].to_string()
+/// Generate a cryptographically random 32-hex-char session bearer token from OS CSPRNG.
+pub fn generate_session_token() -> std::io::Result<String> {
+    let mut bytes = [0u8; 16];
+    let mut f = std::fs::File::open("/dev/urandom")?;
+    f.read_exact(&mut bytes)?;
+    let mut out = String::with_capacity(32);
+    for b in bytes {
+        out.push_str(&format!("{b:02x}"));
+    }
+    Ok(out)
 }
 
 /// Start the `api.service` HTTP/SSE gateway in the background and return a `SurfaceHandle`.
 pub async fn start_surface(cfg: SurfaceConfig) -> std::io::Result<SurfaceHandle> {
     let listener = TcpListener::bind(&cfg.bind_addr).await?;
     let addr = listener.local_addr()?;
-    let token = cfg.auth_token.unwrap_or_else(generate_session_token);
+    if !addr.ip().is_loopback() && !cfg.allow_non_loopback {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing to bind non-loopback address {addr} without net.listen.any (allow_non_loopback)"
+            ),
+        ));
+    }
+
+    let token = match cfg.auth_token {
+        Some(t) => t,
+        None => generate_session_token()?,
+    };
     let url = format!("http://{addr}/?token={token}");
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
 
@@ -135,8 +173,8 @@ pub async fn start_surface(cfg: SurfaceConfig) -> std::io::Result<SurfaceHandle>
     tokio::spawn(async move {
         loop {
             tokio::select! {
-                _ = shutdown_rx.changed() => {
-                    if *shutdown_rx.borrow() {
+                res = shutdown_rx.changed() => {
+                    if res.is_err() || *shutdown_rx.borrow() {
                         break;
                     }
                 }
@@ -189,6 +227,7 @@ pub async fn serve_surface_with_ui(
         project_path,
         ui_dir,
         bind_addr: format!("127.0.0.1:{port}"),
+        allow_non_loopback: false,
         auth_token: None,
     })
     .await?;
@@ -206,6 +245,7 @@ async fn handle_http(mut stream: TcpStream, state: Arc<GatewayState>) -> std::io
     if reader.read_line(&mut request_line).await? == 0 {
         return Ok(());
     }
+    let mut total_header_bytes = request_line.len();
     let mut parts = request_line.split_whitespace();
     let method = parts.next().unwrap_or("GET");
     let target = parts.next().unwrap_or("/");
@@ -214,7 +254,20 @@ async fn handle_http(mut stream: TcpStream, state: Arc<GatewayState>) -> std::io
     let mut headers: HashMap<String, String> = HashMap::new();
     loop {
         let mut header = String::new();
-        reader.read_line(&mut header).await?;
+        let n = reader.read_line(&mut header).await?;
+        if n == 0 {
+            break;
+        }
+        total_header_bytes += n;
+        if total_header_bytes > MAX_HEADER_BYTES {
+            return write_response(
+                &mut writer_half,
+                "431 Request Header Fields Too Large",
+                "application/json",
+                br#"{"error":"request headers too large"}"#,
+            )
+            .await;
+        }
         let trimmed = header.trim();
         if trimmed.is_empty() {
             break;
@@ -223,21 +276,16 @@ async fn handle_http(mut stream: TcpStream, state: Arc<GatewayState>) -> std::io
             let key = k.trim().to_ascii_lowercase();
             let val = v.trim().to_string();
             if key == "content-length" {
-                content_len = val.parse().unwrap_or(0);
+                content_len = val.parse().unwrap_or(usize::MAX);
             }
             headers.insert(key, val);
         }
     }
 
-    let mut body = vec![0u8; content_len];
-    if content_len > 0 {
-        reader.read_exact(&mut body).await?;
-    }
-
     let (path_only, query_str) = target.split_once('?').unwrap_or((target, ""));
     let query = parse_query(query_str);
 
-    // Enforce Origin allowlist + bearer token on all `/api/*` endpoints.
+    // 1. Enforce Origin allowlist + bearer token BEFORE reading any request body.
     if path_only.starts_with("/api/") {
         if let Some(origin) = headers.get("origin")
             && !is_allowed_origin(origin, state.port)
@@ -261,71 +309,152 @@ async fn handle_http(mut stream: TcpStream, state: Arc<GatewayState>) -> std::io
         }
     }
 
-    // Streaming SSE endpoint: `GET /api/events?after_seq=0&topic=...`
-    if method == "GET" && path_only == "/api/events" {
-        return handle_sse(writer_half, state, &query).await;
+    // 2. Cap Content-Length BEFORE allocating memory.
+    if content_len > MAX_BODY_BYTES {
+        return write_response(
+            &mut writer_half,
+            "413 Payload Too Large",
+            "application/json",
+            br#"{"error":"request body exceeds 1 MiB limit"}"#,
+        )
+        .await;
     }
 
-    // JSON API endpoints
-    match (method, path_only) {
-        ("GET", "/api/health") => {
-            let body = json!({
-                "ok": true,
-                "project": state.project_path,
-                "has_ui": state.ui_dir.is_some(),
-            })
-            .to_string();
-            write_response(&mut writer_half, "200 OK", "application/json", body.as_bytes()).await
-        }
-        ("GET", "/api/status") => match call_daemon(&state.socket_path, "daemon.status", json!({})).await {
-            Ok(v) => write_response(&mut writer_half, "200 OK", "application/json", v.to_string().as_bytes()).await,
-            Err(e) => {
-                let err = json!({ "error": e.to_string() }).to_string();
-                write_response(&mut writer_half, "502 Bad Gateway", "application/json", err.as_bytes()).await
+    let mut body = vec![0u8; content_len];
+    if content_len > 0 {
+        reader.read_exact(&mut body).await?;
+    }
+
+    // 3. Streaming SSE endpoint: `GET /api/events?after=0&topic=...`
+    if method == "GET" && path_only == "/api/events" {
+        return handle_sse(writer_half, state, &headers, &query).await;
+    }
+
+    // 4. API endpoints (unknown `/api/*` returns 404, never SPA index.html)
+    if path_only.starts_with("/api/") {
+        return match (method, path_only) {
+            ("GET", "/api/health") => {
+                let body = json!({
+                    "ok": true,
+                    "project": state.project_path,
+                    "has_ui": state.ui_dir.is_some(),
+                })
+                .to_string();
+                write_response(&mut writer_half, "200 OK", "application/json", body.as_bytes())
+                    .await
             }
-        },
-        ("POST", "/api/rpc") => {
-            let payload: Value = match serde_json::from_slice(&body) {
-                Ok(v) => v,
-                Err(e) => {
-                    let err = json!({ "error": format!("invalid JSON body: {e}") }).to_string();
-                    return write_response(&mut writer_half, "400 Bad Request", "application/json", err.as_bytes()).await;
+            ("GET", "/api/status") => {
+                match call_daemon(&state.socket_path, "daemon.status", json!({})).await {
+                    Ok(v) => {
+                        write_response(
+                            &mut writer_half,
+                            "200 OK",
+                            "application/json",
+                            v.to_string().as_bytes(),
+                        )
+                        .await
+                    }
+                    Err(e) => {
+                        let err = json!({ "error": e.to_string() }).to_string();
+                        write_response(
+                            &mut writer_half,
+                            "502 Bad Gateway",
+                            "application/json",
+                            err.as_bytes(),
+                        )
+                        .await
+                    }
                 }
-            };
-            let Some(rpc_method) = payload.get("method").and_then(Value::as_str) else {
-                return write_response(
+            }
+            ("POST", "/api/rpc") => handle_rpc_proxy(&mut writer_half, &state, &body).await,
+            _ => {
+                write_response(
                     &mut writer_half,
-                    "400 Bad Request",
+                    "404 Not Found",
                     "application/json",
-                    br#"{"error":"missing 'method' string"}"#,
+                    br#"{"error":"unknown api endpoint"}"#,
                 )
-                .await;
-            };
-            let rpc_params = payload.get("params").cloned().unwrap_or_else(|| json!({}));
-            match call_daemon(&state.socket_path, rpc_method, rpc_params).await {
-                Ok(v) => {
-                    let out = json!({ "ok": true, "result": v }).to_string();
-                    write_response(&mut writer_half, "200 OK", "application/json", out.as_bytes()).await
-                }
-                Err(e) => {
-                    let out = json!({ "ok": false, "error": e.to_string() }).to_string();
-                    write_response(&mut writer_half, "500 Internal Server Error", "application/json", out.as_bytes()).await
-                }
+                .await
             }
-        }
-        ("GET", _) => serve_static(&mut writer_half, state.ui_dir.as_deref(), path_only).await,
+        };
+    }
+
+    match method {
+        "GET" => serve_static(&mut writer_half, state.ui_dir.as_deref(), path_only).await,
         _ => write_response(&mut writer_half, "404 Not Found", "text/plain", b"Not Found").await,
+    }
+}
+
+async fn handle_rpc_proxy(
+    writer: &mut tokio::net::tcp::WriteHalf<'_>,
+    state: &GatewayState,
+    body: &[u8],
+) -> std::io::Result<()> {
+    let payload: Value = match serde_json::from_slice(body) {
+        Ok(v) => v,
+        Err(e) => {
+            let err = json!({ "error": format!("invalid JSON body: {e}") }).to_string();
+            return write_response(writer, "400 Bad Request", "application/json", err.as_bytes())
+                .await;
+        }
+    };
+    let Some(rpc_method) = payload.get("method").and_then(Value::as_str) else {
+        return write_response(
+            writer,
+            "400 Bad Request",
+            "application/json",
+            br#"{"error":"missing 'method' string"}"#,
+        )
+        .await;
+    };
+
+    if !ALLOWED_WEB_RPC_METHODS.contains(&rpc_method) {
+        let err = json!({
+            "ok": false,
+            "error": format!("method '{rpc_method}' is not allowed over /api/rpc")
+        })
+        .to_string();
+        return write_response(writer, "403 Forbidden", "application/json", err.as_bytes()).await;
+    }
+
+    // Unconditionally pin `path` / `project_path` to the gateway's own project so a UI
+    // bundle can never read or invoke commands against another mounted project.
+    let mut rpc_params = payload.get("params").cloned().unwrap_or_else(|| json!({}));
+    if let Some(map) = rpc_params.as_object_mut() {
+        map.insert("path".into(), json!(state.project_path));
+        map.insert("project_path".into(), json!(state.project_path));
+    }
+
+    match call_daemon(&state.socket_path, rpc_method, rpc_params).await {
+        Ok(v) => {
+            let out = json!({ "ok": true, "result": v }).to_string();
+            write_response(writer, "200 OK", "application/json", out.as_bytes()).await
+        }
+        Err(e) => {
+            let msg = e.to_string();
+            let status = if msg.contains("failed to connect") || msg.contains("No such file") {
+                "502 Bad Gateway"
+            } else {
+                "500 Internal Server Error"
+            };
+            let out = json!({ "ok": false, "error": msg }).to_string();
+            write_response(writer, status, "application/json", out.as_bytes()).await
+        }
     }
 }
 
 async fn handle_sse(
     mut writer: tokio::net::tcp::WriteHalf<'_>,
     state: Arc<GatewayState>,
+    headers: &HashMap<String, String>,
     query: &HashMap<String, String>,
 ) -> std::io::Result<()> {
-    let mut cursor = query
-        .get("after_seq")
+    // Support Last-Event-ID (standard EventSource reconnect), `?after=` (spec), and `?after_seq=`.
+    let mut cursor = headers
+        .get("last-event-id")
         .and_then(|s| s.parse::<u64>().ok())
+        .or_else(|| query.get("after").and_then(|s| s.parse::<u64>().ok()))
+        .or_else(|| query.get("after_seq").and_then(|s| s.parse::<u64>().ok()))
         .unwrap_or(0);
     let topic_prefix = query.get("topic").cloned().unwrap_or_default();
     let max_events = query.get("max_events").and_then(|s| s.parse::<usize>().ok());
@@ -335,6 +464,7 @@ async fn handle_sse(
     writer.flush().await?;
 
     let mut sent = 0usize;
+    let mut idle_ticks = 0u32;
     let mut shutdown_rx = state.shutdown_rx.clone();
 
     loop {
@@ -344,37 +474,58 @@ async fn handle_sse(
             json!({
                 "after_seq": cursor,
                 "topic_prefix": topic_prefix,
+                "project_path": state.project_path,
                 "limit": 100,
             }),
         )
         .await
-            && let Some(events) = res.get("events").and_then(Value::as_array)
         {
-            for ev in events {
-                let seq = ev.get("seq").and_then(Value::as_u64).unwrap_or(cursor);
-                let topic = ev
-                    .get("topic")
-                    .and_then(Value::as_str)
-                    .unwrap_or("message");
-                let frame = format!("id: {seq}\nevent: {topic}\ndata: {ev}\n\n");
-                if writer.write_all(frame.as_bytes()).await.is_err() {
-                    return Ok(());
+            // Detect daemon restart (latest_seq < cursor) and reset cursor cleanly.
+            if let Some(latest) = res.get("latest_seq").and_then(Value::as_u64)
+                && latest < cursor
+            {
+                cursor = 0;
+            }
+            if let Some(events) = res.get("events").and_then(Value::as_array) {
+                for ev in events {
+                    let seq = ev.get("seq").and_then(Value::as_u64).unwrap_or(cursor);
+                    let raw_topic = ev
+                        .get("topic")
+                        .and_then(Value::as_str)
+                        .unwrap_or("message");
+                    let safe_topic = raw_topic.replace(['\r', '\n'], "");
+                    let frame = format!("id: {seq}\nevent: {safe_topic}\ndata: {ev}\n\n");
+                    if writer.write_all(frame.as_bytes()).await.is_err() {
+                        return Ok(());
+                    }
+                    cursor = seq;
+                    sent += 1;
+                    idle_ticks = 0;
+                    if max_events.is_some_and(|m| sent >= m) {
+                        let _ = writer.flush().await;
+                        return Ok(());
+                    }
                 }
-                cursor = seq;
-                sent += 1;
-                if max_events.is_some_and(|m| sent >= m) {
-                    let _ = writer.flush().await;
+                if !events.is_empty() && writer.flush().await.is_err() {
                     return Ok(());
                 }
             }
-            if !events.is_empty() && writer.flush().await.is_err() {
+        }
+
+        // Periodic heartbeat detects disconnected SSE clients so tasks don't leak.
+        idle_ticks += 1;
+        if idle_ticks >= SSE_HEARTBEAT_TICKS {
+            idle_ticks = 0;
+            if writer.write_all(b": keepalive\n\n").await.is_err()
+                || writer.flush().await.is_err()
+            {
                 return Ok(());
             }
         }
 
         tokio::select! {
-            _ = shutdown_rx.changed() => {
-                if *shutdown_rx.borrow() {
+            res = shutdown_rx.changed() => {
+                if res.is_err() || *shutdown_rx.borrow() {
                     return Ok(());
                 }
             }
@@ -398,7 +549,8 @@ async fn serve_static(
         .await;
     };
 
-    let rel = req_path.trim_start_matches('/');
+    let decoded = percent_decode(req_path);
+    let rel = decoded.trim_start_matches('/');
     let rel_path = if rel.is_empty() {
         PathBuf::from("index.html")
     } else {
@@ -416,6 +568,8 @@ async fn serve_static(
     let candidate = root.join(&rel_path);
     let target_file = if candidate.is_file() {
         candidate
+    } else if has_asset_extension(&rel_path) {
+        return write_response(writer, "404 Not Found", "text/plain", b"Not Found").await;
     } else {
         let fallback = root.join("index.html");
         if fallback.is_file() {
@@ -433,6 +587,13 @@ async fn serve_static(
     let bytes = std::fs::read(&canonical_target)?;
     let mime = content_type_for(&canonical_target);
     write_response(writer, "200 OK", mime, &bytes).await
+}
+
+fn has_asset_extension(path: &Path) -> bool {
+    matches!(
+        path.extension().and_then(|e| e.to_str()).unwrap_or(""),
+        "js" | "mjs" | "css" | "json" | "svg" | "png" | "jpg" | "jpeg" | "ico" | "wasm" | "map"
+    )
 }
 
 fn content_type_for(path: &Path) -> &'static str {
@@ -537,5 +698,13 @@ mod tests {
         assert!(is_allowed_origin("http://localhost:7878", 7878));
         assert!(!is_allowed_origin("https://evil.example", 7878));
         assert!(!is_allowed_origin("http://127.0.0.1:9999", 7878));
+    }
+
+    #[test]
+    fn csprng_tokens_are_unique_32_hex() {
+        let a = generate_session_token().unwrap();
+        let b = generate_session_token().unwrap();
+        assert_eq!(a.len(), 32);
+        assert_ne!(a, b);
     }
 }

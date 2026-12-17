@@ -51,6 +51,21 @@ pub enum PluginError {
         reason: String,
     },
 
+    #[error("invalid plugin id '{0}': must match ^[a-z0-9][a-z0-9._-]{{0,63}}$")]
+    InvalidPluginId(String),
+
+    #[error("invalid manifest for plugin '{plugin_id}': {reason}")]
+    InvalidManifest { plugin_id: String, reason: String },
+
+    #[error("duplicate command '{command}' already registered by plugin '{existing_plugin}'")]
+    DuplicateCommand {
+        command: String,
+        existing_plugin: String,
+    },
+
+    #[error("path escape rejected: {0}")]
+    PathEscape(String),
+
     #[error("lockfile hash mismatch for plugin '{plugin_id}': expected {expected}, got {actual}")]
     LockfileMismatch {
         plugin_id: String,
