@@ -1,0 +1,28 @@
+[plugin]
+id = "budget-default"
+version = "0.1.0"
+description = "Privileged host plugin enforcing step, wall-clock, and output budget ceilings."
+role = "host"
+
+[runtime]
+kind = "rpc-stdio"
+entrypoint = "python3"
+args = ["main.py"]
+inject = []
+provide = ["policy.budget"]
+
+[capabilities]
+allow = [
+  "command.register",
+  "service.provide.host",
+]
+
+[[commands]]
+name = "budget.health"
+description = "Verify budget policy evaluator health"
+input_schema = { type = "object", additionalProperties = false }
+
+[[commands]]
+name = "budget.check"
+description = "Evaluate whether a run is within configured step, runtime, and output ceilings"
+input_schema = { type = "object", required = ["run_id"], properties = { run_id = { type = "string", minLength = 1 }, steps = { type = "integer", minimum = 0 }, elapsed_secs = { type = "integer", minimum = 0 }, output_bytes = { type = "integer", minimum = 0 }, max_steps = { type = "integer", minimum = 1 }, max_runtime_seconds = { type = "integer", minimum = 1 }, max_output_bytes = { type = "integer", minimum = 256 } } }

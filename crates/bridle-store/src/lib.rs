@@ -14,5 +14,5 @@ pub mod traces;
 pub use error::{Result, StoreError};
 pub use global::{GlobalStore, ProjectRecord};
 pub use memory::{EMBEDDING_DIM, MemoryHit, TurnRecord};
-pub use project::{PluginSnapshot, ProjectStore};
+pub use project::{AgentRunEvent, AgentRunRecord, PluginSnapshot, ProjectStore};
 pub use traces::{AdapterRecord, CommandHabit, ToolTrace};

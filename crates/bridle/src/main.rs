@@ -137,8 +137,58 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         open: bool,
     },
+    /// Start, inspect, or cancel daemon-owned headless agent runs.
+    Agent {
+        #[command(subcommand)]
+        action: AgentCommands,
+    },
     /// Gracefully shut down bridled.
     Shutdown,
+}
+
+#[derive(Debug, Subcommand)]
+enum AgentCommands {
+    /// Start a headless agent run inside an isolated workspace.
+    Start {
+        objective: String,
+        /// Runner command + args (e.g. `--runner claude --runner -p`).
+        #[arg(long = "runner", required = true)]
+        runner_cmd: Vec<String>,
+        /// Optional independent host verification command + args.
+        #[arg(long = "verify")]
+        verify_cmd: Vec<String>,
+        /// Optional idempotency key to prevent duplicate runs.
+        #[arg(long)]
+        idempotency_key: Option<String>,
+        #[arg(long, default_value = ".")]
+        path: PathBuf,
+    },
+    /// Check status of an agent run.
+    Status {
+        run_id: String,
+        #[arg(long, default_value = ".")]
+        path: PathBuf,
+    },
+    /// Retrieve full result, diff, and verification evidence of an agent run.
+    Result {
+        run_id: String,
+        #[arg(long, default_value = ".")]
+        path: PathBuf,
+    },
+    /// List ordered events for an agent run.
+    Events {
+        run_id: String,
+        #[arg(long, default_value_t = 0)]
+        after_seq: i64,
+        #[arg(long, default_value = ".")]
+        path: PathBuf,
+    },
+    /// Cancel a running agent run and terminate its child process group.
+    Cancel {
+        run_id: String,
+        #[arg(long, default_value = ".")]
+        path: PathBuf,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -481,6 +531,78 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .await?;
             print_json(&res);
         }
+        Commands::Agent { action } => match action {
+            AgentCommands::Start {
+                objective,
+                runner_cmd,
+                verify_cmd,
+                idempotency_key,
+                path,
+            } => {
+                ensure_daemon_running(&socket, cli.no_autostart).await?;
+                let mut params = json!({
+                    "path": resolve_path(&path),
+                    "objective": objective,
+                    "runner_cmd": runner_cmd,
+                });
+                if !verify_cmd.is_empty() {
+                    params["verify_cmd"] = json!(verify_cmd);
+                }
+                if let Some(key) = idempotency_key {
+                    params["idempotency_key"] = json!(key);
+                }
+                let res = call_daemon(&socket, "agent.start", params).await?;
+                print_json(&res);
+            }
+            AgentCommands::Status { run_id, path } => {
+                ensure_daemon_running(&socket, cli.no_autostart).await?;
+                let res = call_daemon(
+                    &socket,
+                    "agent.status",
+                    json!({ "path": resolve_path(&path), "run_id": run_id }),
+                )
+                .await?;
+                print_json(&res);
+            }
+            AgentCommands::Result { run_id, path } => {
+                ensure_daemon_running(&socket, cli.no_autostart).await?;
+                let res = call_daemon(
+                    &socket,
+                    "agent.result",
+                    json!({ "path": resolve_path(&path), "run_id": run_id }),
+                )
+                .await?;
+                print_json(&res);
+            }
+            AgentCommands::Events {
+                run_id,
+                after_seq,
+                path,
+            } => {
+                ensure_daemon_running(&socket, cli.no_autostart).await?;
+                let res = call_daemon(
+                    &socket,
+                    "agent.events",
+                    json!({
+                        "path": resolve_path(&path),
+                        "run_id": run_id,
+                        "after_seq": after_seq,
+                    }),
+                )
+                .await?;
+                print_json(&res);
+            }
+            AgentCommands::Cancel { run_id, path } => {
+                ensure_daemon_running(&socket, cli.no_autostart).await?;
+                let res = call_daemon(
+                    &socket,
+                    "agent.cancel",
+                    json!({ "path": resolve_path(&path), "run_id": run_id }),
+                )
+                .await?;
+                print_json(&res);
+            }
+        },
         Commands::Shutdown => {
             let res = call_daemon(&socket, "daemon.shutdown", json!({})).await?;
             print_json(&res);

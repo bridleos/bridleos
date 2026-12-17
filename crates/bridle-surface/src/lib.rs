@@ -49,6 +49,11 @@ pub const ALLOWED_WEB_RPC_METHODS: &[&str] = &[
     "trace.predict",
     "intel.route",
     "process.list",
+    "agent.start",
+    "agent.status",
+    "agent.result",
+    "agent.events",
+    "agent.cancel",
 ];
 
 const FALLBACK_HTML: &str = r#"<!doctype html>

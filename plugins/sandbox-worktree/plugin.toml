@@ -1,0 +1,46 @@
+[plugin]
+id = "sandbox-worktree"
+version = "0.1.0"
+description = "Privileged host plugin providing disposable workspace isolation and bounded foreground exec."
+role = "host"
+
+[runtime]
+kind = "rpc-stdio"
+entrypoint = "python3"
+args = ["main.py"]
+inject = []
+provide = ["exec.sandbox"]
+
+[capabilities]
+allow = [
+  "command.register",
+  "fs.read",
+  "fs.write",
+  "process.spawn",
+  "service.provide.host",
+]
+
+[[commands]]
+name = "sandbox.health"
+description = "Verify sandbox tooling availability"
+input_schema = { type = "object", additionalProperties = false }
+
+[[commands]]
+name = "sandbox.prepare"
+description = "Create a disposable workspace copy of a repository"
+input_schema = { type = "object", required = ["repo_path"], properties = { repo_path = { type = "string", minLength = 1 }, run_id = { type = "string" } } }
+
+[[commands]]
+name = "sandbox.exec"
+description = "Run a bounded foreground command inside a prepared disposable workspace"
+input_schema = { type = "object", required = ["workspace", "cmd"], properties = { workspace = { type = "string", minLength = 1 }, cmd = { type = "array", minItems = 1, items = { type = "string" } }, timeout_secs = { type = "integer", minimum = 1, maximum = 3600 }, max_output_bytes = { type = "integer", minimum = 256, maximum = 1048576 } } }
+
+[[commands]]
+name = "sandbox.diff"
+description = "Inspect changed files and unified diff in a prepared workspace"
+input_schema = { type = "object", required = ["workspace"], properties = { workspace = { type = "string", minLength = 1 } } }
+
+[[commands]]
+name = "sandbox.cleanup"
+description = "Remove a prepared disposable workspace"
+input_schema = { type = "object", required = ["workspace"], properties = { workspace = { type = "string", minLength = 1 } } }

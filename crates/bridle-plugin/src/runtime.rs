@@ -1,5 +1,7 @@
+use std::collections::HashMap;
 use std::path::Path;
 use std::process::Stdio;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -7,8 +9,8 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, ChildStdin, ChildStdout, Command};
-use tokio::sync::Mutex;
+use tokio::process::{Child, ChildStdin, Command};
+use tokio::sync::{Mutex, oneshot};
 use tokio::time::timeout;
 
 use crate::error::{PluginError, Result};
@@ -56,22 +58,25 @@ struct RpcErrorObj {
     message: String,
 }
 
-struct StdioTransport {
-    child: Child,
-    stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
-}
+type PendingMap = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value>>>>>;
 
-/// Out-of-process JSON-RPC 2.0 plugin communicating over stdin/stdout.
+/// Multiplexed, non-blocking out-of-process JSON-RPC 2.0 plugin communicating over stdin/stdout.
+///
+/// Concurrent requests (such as `runner.cancel` while `runner.run` or `sandbox.exec` is active)
+/// do not block each other, and a timed-out call removes its ID from `pending` so late replies
+/// never poison subsequent calls.
 pub struct StdioRpcInstance {
     plugin_id: String,
-    request_timeout: Duration,
+    health_timeout: Duration,
+    command_timeout: Duration,
     next_id: AtomicU64,
-    transport: Mutex<StdioTransport>,
+    stdin: Mutex<ChildStdin>,
+    child: Mutex<Child>,
+    pending: PendingMap,
 }
 
 impl StdioRpcInstance {
-    async fn request(&self, method: &str, params: Value) -> Result<Value> {
+    async fn request(&self, method: &str, params: Value, req_timeout: Duration) -> Result<Value> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let req = RpcRequest {
             jsonrpc: "2.0",
@@ -82,52 +87,51 @@ impl StdioRpcInstance {
         let mut line = serde_json::to_string(&req)?;
         line.push('\n');
 
-        let mut guard = self.transport.lock().await;
-        let fut = async {
-            guard.stdin.write_all(line.as_bytes()).await?;
-            guard.stdin.flush().await?;
+        let (tx, rx) = oneshot::channel();
+        self.pending.lock().await.insert(id, tx);
 
-            let mut resp_line = String::new();
-            let bytes = guard.stdout.read_line(&mut resp_line).await?;
-            if bytes == 0 {
-                return Err(PluginError::Protocol {
-                    plugin_id: self.plugin_id.clone(),
-                    message: "plugin closed stdout unexpectedly".into(),
-                });
+        {
+            let mut stdin = self.stdin.lock().await;
+            if let Err(err) = stdin.write_all(line.as_bytes()).await {
+                self.pending.lock().await.remove(&id);
+                return Err(err.into());
             }
-            let resp: RpcResponse = serde_json::from_str(resp_line.trim())?;
-            if resp.id != id {
-                return Err(PluginError::Protocol {
-                    plugin_id: self.plugin_id.clone(),
-                    message: format!("mismatched response id: expected {id}, got {}", resp.id),
-                });
+            if let Err(err) = stdin.flush().await {
+                self.pending.lock().await.remove(&id);
+                return Err(err.into());
             }
-            if let Some(err) = resp.error {
-                return Err(PluginError::Protocol {
-                    plugin_id: self.plugin_id.clone(),
-                    message: format!("RPC error {}: {}", err.code, err.message),
-                });
-            }
-            Ok(resp.result.unwrap_or(Value::Null))
-        };
+        }
 
-        timeout(self.request_timeout, fut).await.map_err(|_| {
-            PluginError::HealthCheckFailed {
+        match timeout(req_timeout, rx).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) => Err(PluginError::Protocol {
                 plugin_id: self.plugin_id.clone(),
-                reason: format!("request '{method}' timed out after {:?}", self.request_timeout),
+                message: "plugin closed stdout unexpectedly".into(),
+            }),
+            Err(_) => {
+                // Remove timed-out ID so any late reply is safely discarded.
+                self.pending.lock().await.remove(&id);
+                Err(PluginError::HealthCheckFailed {
+                    plugin_id: self.plugin_id.clone(),
+                    reason: format!("request '{method}' timed out after {:?}", req_timeout),
+                })
             }
-        })?
+        }
     }
 }
 
 #[async_trait]
 impl PluginInstance for StdioRpcInstance {
     async fn init(&self) -> Result<()> {
-        self.request("plugin.init", json!({})).await.map(|_| ())
+        self.request("plugin.init", json!({}), self.health_timeout)
+            .await
+            .map(|_| ())
     }
 
     async fn ping(&self) -> Result<()> {
-        let res = self.request("plugin.ping", json!({})).await?;
+        let res = self
+            .request("plugin.ping", json!({}), self.health_timeout)
+            .await?;
         if res == json!("pong") || res.get("ok") == Some(&json!(true)) {
             Ok(())
         } else {
@@ -145,15 +149,17 @@ impl PluginInstance for StdioRpcInstance {
                 "command": command,
                 "args": args,
             }),
+            self.command_timeout,
         )
         .await
     }
 
     async fn shutdown(&self) -> Result<()> {
-        let mut guard = self.transport.lock().await;
+        let mut child = self.child.lock().await;
         // Best-effort graceful kill; ensures zero orphan processes on dispose.
-        let _ = guard.child.start_kill();
-        let _ = timeout(Duration::from_millis(500), guard.child.wait()).await;
+        let _ = child.start_kill();
+        let _ = timeout(Duration::from_millis(500), child.wait()).await;
+        self.pending.lock().await.clear();
         Ok(())
     }
 }
@@ -162,12 +168,14 @@ impl PluginInstance for StdioRpcInstance {
 #[derive(Debug, Clone)]
 pub struct StdioRpcRuntime {
     pub request_timeout: Duration,
+    pub command_timeout: Duration,
 }
 
 impl Default for StdioRpcRuntime {
     fn default() -> Self {
         Self {
             request_timeout: Duration::from_secs(3),
+            command_timeout: Duration::from_secs(600),
         }
     }
 }
@@ -215,15 +223,57 @@ impl PluginRuntime for StdioRpcRuntime {
             message: "failed to capture plugin stdout".into(),
         })?;
 
+        let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
+        let reader_pending = pending.clone();
+        let reader_plugin_id = manifest.plugin.id.clone();
+
+        tokio::spawn(async move {
+            let mut reader = BufReader::new(stdout);
+            loop {
+                let mut line = String::new();
+                match reader.read_line(&mut line).await {
+                    Ok(0) | Err(_) => {
+                        // EOF / pipe error: fail all inflight waiters cleanly.
+                        let mut map = reader_pending.lock().await;
+                        for (_, tx) in map.drain() {
+                            let _ = tx.send(Err(PluginError::Protocol {
+                                plugin_id: reader_plugin_id.clone(),
+                                message: "plugin closed stdout unexpectedly".into(),
+                            }));
+                        }
+                        break;
+                    }
+                    Ok(_) => {
+                        let trimmed = line.trim();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        if let Ok(resp) = serde_json::from_str::<RpcResponse>(trimmed)
+                            && let Some(tx) = reader_pending.lock().await.remove(&resp.id)
+                        {
+                            let outcome = if let Some(err) = resp.error {
+                                Err(PluginError::Protocol {
+                                    plugin_id: reader_plugin_id.clone(),
+                                    message: format!("RPC error {}: {}", err.code, err.message),
+                                })
+                            } else {
+                                Ok(resp.result.unwrap_or(Value::Null))
+                            };
+                            let _ = tx.send(outcome);
+                        }
+                    }
+                }
+            }
+        });
+
         Ok(Box::new(StdioRpcInstance {
             plugin_id: manifest.plugin.id.clone(),
-            request_timeout: self.request_timeout,
+            health_timeout: self.request_timeout,
+            command_timeout: self.command_timeout,
             next_id: AtomicU64::new(1),
-            transport: Mutex::new(StdioTransport {
-                child,
-                stdin,
-                stdout: BufReader::new(stdout),
-            }),
+            stdin: Mutex::new(stdin),
+            child: Mutex::new(child),
+            pending,
         }))
     }
 }

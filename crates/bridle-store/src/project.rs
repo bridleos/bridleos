@@ -56,7 +56,63 @@ CREATE TABLE IF NOT EXISTS turns (
     outcome TEXT,
     synopsis TEXT
 );
+
+CREATE TABLE IF NOT EXISTS agent_runs (
+    run_id TEXT PRIMARY KEY,
+    idempotency_key TEXT UNIQUE,
+    objective TEXT NOT NULL,
+    base_revision TEXT NOT NULL DEFAULT '',
+    workspace_dir TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL,
+    summary TEXT NOT NULL DEFAULT '',
+    changed_files_json TEXT NOT NULL DEFAULT '[]',
+    diff_text TEXT NOT NULL DEFAULT '',
+    verification_json TEXT NOT NULL DEFAULT '[]',
+    usage_json TEXT NOT NULL DEFAULT '"unknown"',
+    error TEXT,
+    created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+    updated_at INTEGER NOT NULL DEFAULT (unixepoch())
+);
+
+CREATE TABLE IF NOT EXISTS agent_run_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    ts INTEGER NOT NULL DEFAULT (unixepoch())
+);
+CREATE INDEX IF NOT EXISTS idx_agent_run_events ON agent_run_events (run_id, seq);
 "#;
+
+/// Durable record of a daemon-owned agent run.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentRunRecord {
+    pub run_id: String,
+    pub idempotency_key: Option<String>,
+    pub objective: String,
+    pub base_revision: String,
+    pub workspace_dir: String,
+    pub status: String,
+    pub summary: String,
+    pub changed_files: Vec<String>,
+    pub diff: String,
+    pub verification: Value,
+    pub usage: Value,
+    pub error: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+/// Durable ordered event emitted during an agent run.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentRunEvent {
+    pub run_id: String,
+    pub seq: i64,
+    pub kind: String,
+    pub payload: Value,
+    pub ts: i64,
+}
 
 /// A persisted snapshot of a plugin's manifest and source files for instant rollback.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -382,6 +438,174 @@ impl ProjectStore {
     pub async fn list_adapters(&self) -> Result<Vec<AdapterRecord>> {
         traces::list_adapters(&self.conn).await
     }
+
+    // --- Daemon-Owned Agent Runs & Ordered Events ---
+
+    pub async fn find_run_by_idempotency(&self, key: &str) -> Result<Option<AgentRunRecord>> {
+        let mut rows = self
+            .conn
+            .query(
+                "SELECT run_id, idempotency_key, objective, base_revision, workspace_dir, status,
+                        summary, changed_files_json, diff_text, verification_json, usage_json,
+                        error, created_at, updated_at
+                 FROM agent_runs WHERE idempotency_key = ?1",
+                params![key],
+            )
+            .await?;
+        if let Some(row) = rows.next().await? {
+            Ok(Some(row_to_agent_run(&row)?))
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub async fn create_agent_run(
+        &self,
+        run_id: &str,
+        idempotency_key: Option<&str>,
+        objective: &str,
+        base_revision: &str,
+        workspace_dir: &str,
+        status: &str,
+    ) -> Result<()> {
+        self.conn
+            .execute(
+                "INSERT INTO agent_runs
+                   (run_id, idempotency_key, objective, base_revision, workspace_dir, status)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![run_id, idempotency_key, objective, base_revision, workspace_dir, status],
+            )
+            .await?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn update_agent_run(
+        &self,
+        run_id: &str,
+        status: &str,
+        summary: &str,
+        changed_files: &[String],
+        diff: &str,
+        verification: &Value,
+        usage: &Value,
+        error: Option<&str>,
+    ) -> Result<()> {
+        let files_json = serde_json::to_string(changed_files)?;
+        let ver_json = serde_json::to_string(verification)?;
+        let usage_json = serde_json::to_string(usage)?;
+        self.conn
+            .execute(
+                "UPDATE agent_runs
+                 SET status = ?2, summary = ?3, changed_files_json = ?4, diff_text = ?5,
+                     verification_json = ?6, usage_json = ?7, error = ?8, updated_at = unixepoch()
+                 WHERE run_id = ?1",
+                params![run_id, status, summary, files_json, diff, ver_json, usage_json, error],
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub async fn get_agent_run(&self, run_id: &str) -> Result<Option<AgentRunRecord>> {
+        let mut rows = self
+            .conn
+            .query(
+                "SELECT run_id, idempotency_key, objective, base_revision, workspace_dir, status,
+                        summary, changed_files_json, diff_text, verification_json, usage_json,
+                        error, created_at, updated_at
+                 FROM agent_runs WHERE run_id = ?1",
+                params![run_id],
+            )
+            .await?;
+        if let Some(row) = rows.next().await? {
+            Ok(Some(row_to_agent_run(&row)?))
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub async fn append_run_event(
+        &self,
+        run_id: &str,
+        kind: &str,
+        payload: &Value,
+    ) -> Result<i64> {
+        let mut seq_rows = self
+            .conn
+            .query(
+                "SELECT COALESCE(MAX(seq), 0) + 1 FROM agent_run_events WHERE run_id = ?1",
+                params![run_id],
+            )
+            .await?;
+        let next_seq: i64 = seq_rows
+            .next()
+            .await?
+            .map(|r| r.get(0))
+            .transpose()?
+            .unwrap_or(1);
+        let payload_json = serde_json::to_string(payload)?;
+        self.conn
+            .execute(
+                "INSERT INTO agent_run_events (run_id, seq, kind, payload_json)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![run_id, next_seq, kind, payload_json],
+            )
+            .await?;
+        Ok(next_seq)
+    }
+
+    pub async fn list_run_events(
+        &self,
+        run_id: &str,
+        after_seq: i64,
+        limit: i64,
+    ) -> Result<Vec<AgentRunEvent>> {
+        let mut rows = self
+            .conn
+            .query(
+                "SELECT run_id, seq, kind, payload_json, ts
+                 FROM agent_run_events
+                 WHERE run_id = ?1 AND seq > ?2
+                 ORDER BY seq ASC
+                 LIMIT ?3",
+                params![run_id, after_seq, limit],
+            )
+            .await?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().await? {
+            let payload_raw: String = row.get(3)?;
+            out.push(AgentRunEvent {
+                run_id: row.get(0)?,
+                seq: row.get(1)?,
+                kind: row.get(2)?,
+                payload: serde_json::from_str(&payload_raw).unwrap_or(Value::Null),
+                ts: row.get(4)?,
+            });
+        }
+        Ok(out)
+    }
+}
+
+fn row_to_agent_run(row: &libsql::Row) -> Result<AgentRunRecord> {
+    let files_raw: String = row.get(7)?;
+    let ver_raw: String = row.get(9)?;
+    let usage_raw: String = row.get(10)?;
+    Ok(AgentRunRecord {
+        run_id: row.get(0)?,
+        idempotency_key: row.get(1)?,
+        objective: row.get(2)?,
+        base_revision: row.get(3)?,
+        workspace_dir: row.get(4)?,
+        status: row.get(5)?,
+        summary: row.get(6)?,
+        changed_files: serde_json::from_str(&files_raw).unwrap_or_default(),
+        diff: row.get(8)?,
+        verification: serde_json::from_str(&ver_raw).unwrap_or(Value::Null),
+        usage: serde_json::from_str(&usage_raw).unwrap_or(Value::String("unknown".into())),
+        error: row.get(11)?,
+        created_at: row.get(12)?,
+        updated_at: row.get(13)?,
+    })
 }
 
 #[cfg(test)]
