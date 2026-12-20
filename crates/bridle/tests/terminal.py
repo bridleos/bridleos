@@ -70,7 +70,8 @@ class Client:
             self.process.terminate()
         elif crash:
             children = Path(f'/proc/{self.process.pid}/task/{self.process.pid}/children')
-            child, = children.read_text().split()
+            child, = [pid for pid in children.read_text().split()
+                      if Path(f'/proc/{pid}/exe').resolve() == cli.with_name('bridle-tui')]
             assert Path(f'/proc/{child}/exe').resolve() == cli.with_name('bridle-tui')
             os.kill(int(child), signal.SIGKILL)
         else:
@@ -117,7 +118,58 @@ role = "host"
         call('plugin', 'approve', plugin, 'process.spawn', *caps)
 
 
+def paired():
+    Path('charts').mkdir()
+    Path('charts/Dawn.txt').write_text('[C]Morning')
+    Path('charts/Dusk.txt').write_text('[G]Night')
+    Path('bridle.toml').write_text(f'''[app]
+name = "songs"
+[surface.web]
+ui_plugin = "songbook-web"
+bind = "127.0.0.1:0"
+[[plugins]]
+id = "api-http-ws"
+source = "{plugins}/api-http-ws"
+role = "host"
+[[plugins]]
+id = "song-to-html"
+source = "{plugins}/song-to-html"
+[[plugins]]
+id = "songbook-web"
+source = "{plugins}/songbook-web"
+''')
+    report = json.loads(sp.run([cli, 'up'], timeout=15, stdout=sp.PIPE).stdout)
+    assert {p['plugin_id'] for p in report['mount']['plugins']
+            if p['status'] == 'pending_approval'} == {'api-http-ws', 'song-to-html'}
+    call('plugin','approve','api-http-ws','process.spawn','service.provide.host')
+    call('plugin','approve','song-to-html','process.spawn')
+    session = call('--headless')['session_id']
+    opener = root/'xdg-open'
+    opener.write_text('#!/bin/sh\nprintf %s "$1" > opened\n')
+    opener.chmod(0o700)
+    os.environ.update(DISPLAY=':99', PATH=str(root)+os.pathsep+os.environ['PATH'])
+    chat = Client()
+    chat.expect(session)
+    script = plugins.parent/'crates/bridled/tests/support/songbook.cjs'
+    with sp.Popen(['node', script, 'paired'], stdin=sp.PIPE, stdout=sp.PIPE, text=True) as browser:
+        try:
+            assert browser.stdout is not None
+            assert select.select([browser.stdout], [], [], 15)[0]
+            assert browser.stdout.readline().strip() == 'dirty'
+            chat.close(crash=True)
+            assert call('--headless')['session_id'] == session
+            browser.communicate('resume\n', timeout=15)
+            assert browser.returncode == 0
+        finally:
+            if browser.poll() is None:
+                browser.kill()
+    assert Path('charts/Dawn.txt').read_text() == '[C]Morning'
+
+
 try:
+    if sys.argv[2:] == ['paired']:
+        paired()
+        sys.exit(0)
     prepare()
     session = call('--headless')['session_id']
     first = Client()

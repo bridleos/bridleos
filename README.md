@@ -37,7 +37,7 @@ cargo install --path crates/bridle-tui   # terminal UI
 bridleos init ~/my-project               # set up a project and start the daemon
 cd ~/my-project
 bridleos                                 # attach using your configured surfaces
-bridleos --surface tui-chat              # terminal inspector for this launch
+bridleos --surface tui-chat              # chat and terminal inspector for this launch
 bridleos --headless                      # print a JSON snapshot, no interactive client
 bridleos --safe                          # list personal preferences and failure history
 bridleos ui --path ~/my-project --open   # or open the browser view
@@ -47,6 +47,12 @@ bridleos --help
 In an initialized directory, bare `bridleos` attaches without restarting the project. In a pipeline it prints JSON. In a terminal the selection order is `--surface`, personal preference, project `default_surface`, then the bundled terminal client and (with a display) web client. Web requires an approved `api.service` provider. Use `--surface cli` for a snapshot. Explicit `mount` replaces the session and stops its tasks.
 
 Use `bridleos --safe disable ID` to skip a broken client, `--safe restore` to prefer the built-in CLI, or `--safe reset` to clear personal surface settings and failure history. These operations don't start a daemon or change project files. Sample plugins are in [`plugins/`](plugins).
+
+### Using both interfaces
+
+The [terminal client](plugins/tui-chat) shares session messages and run status. Replies are local test echoes, not agent actions. Press Ctrl-P for commands, Esc for inspection, or Ctrl-C to detach. Try `layout preview sidebar` in the palette, then `layout apply` or `layout discard`.
+
+For a [songbook](plugins/songbook-web), configure the web assets, renderer and gateway as described there. Omit `default_surface` to get both clients on a graphical desktop. The editor previews unsaved text and keeps drafts through a tab reload on the same gateway. It does not write chart files. Copy edits before closing the tab or stopping the gateway.
 
 ## Contributing
 

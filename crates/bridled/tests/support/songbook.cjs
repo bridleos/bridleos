@@ -8,13 +8,20 @@ async function test() {
     const page = await browser.newPage();
     page.setDefaultTimeout(5000);
     page.on('pageerror', error => console.error(error));
-    await page.goto(process.env.SONGBOOK_URL);
+    const paired = process.argv[2] === 'paired';
+    await page.goto(paired ? require('node:fs').readFileSync('opened', 'utf8') : process.env.SONGBOOK_URL);
     const editor = page.getByRole('textbox');
     const chart = page.getByRole('combobox');
     const preview = page.frameLocator('iframe');
     await preview.getByText('Morning', {exact:false}).waitFor();
     await editor.fill('[Em]Unsaved');
     await preview.getByText('Unsaved', {exact:false}).waitFor();
+    if (paired) {
+      console.log('dirty');
+      await new Promise(resolve => process.stdin.once('data', resolve));
+      process.stdin.pause();
+      assert.equal(await editor.inputValue(), '[Em]Unsaved');
+    }
     await chart.selectOption('Dusk.txt');
     await preview.getByText('Night', {exact:false}).waitFor();
     assert.equal(await editor.inputValue(), '[G]Night');
