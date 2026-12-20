@@ -259,14 +259,16 @@ source="{0}/skills-music""#,
         (&mut self.server).await.unwrap();
         let file = self.project.join("bridle.toml");
         let config = fs::read_to_string(&file).unwrap();
-        fs::write(
-            file,
-            config.replace(
-                "id = \"adaptation-stage\"",
-                "id = \"adaptation-stage\"\nenabled = false",
-            ),
-        )
-        .unwrap();
+        if !config.contains("id = \"adaptation-stage\"\nenabled = false") {
+            fs::write(
+                file,
+                config.replace(
+                    "id = \"adaptation-stage\"",
+                    "id = \"adaptation-stage\"\nenabled = false",
+                ),
+            )
+            .unwrap();
+        }
         let daemon = Daemon::new(self._tmp.path().join("global.db"))
             .await
             .unwrap();

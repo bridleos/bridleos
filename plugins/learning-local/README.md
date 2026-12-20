@@ -1,5 +1,15 @@
 # Local learning policy
 
+## Reflect without installing anything
+
+Use `/reconsider` to clear a previous rejection without applying anything. Metrics cover the whole project preview slot, including controls added directly through the planner, not just suggestions.
+
+The chat TUI samples `learning.reflect` about every two seconds. A single passive hint follows changes to evidence, active editor, renderer availability and user preferences; it never sends a prompt or changes focus. `/reflect` requests review now. `/apply` confirms the exact project-view diff; `/deny` remembers the rejection. `/undo` stages restoration for separate confirmation. Existing controls and an intentionally emptied slot after undo suppress suggestions. An explicit request to the adaptation planner remains independent.
+
+`learning.reflect` takes a mounted `path`. Without a target it returns a report only. Add the full current `context.current` as `target` to stage an eligible suggestion for `control.confirm` or `control.decline`. The build-time rule looks for successful, uncorrected dark preview requests in at least two mount sessions in the latest 100 observations. It uses the existing renderer without additional permissions, even if the conversational planner is absent. The same rolling window measures successful uncorrected button reuse, estimated steps saved (one avoided request per reuse), and regressions (failed or negatively rated clicks and confirmed undos). These are proxies, not timing or satisfaction measurements.
+
+`learning.preferences` takes `path` and `patch` (`{}` to inspect). Set `quiet_until` to Unix seconds, `pinned` to freeze the slot, `declined` to suppress or reset the suggestion, `label` to a custom button label or null, and `label_pinned` to keep an explicit label even if it matched the generated default. An edited label wins over a changed default; an untouched unpinned label follows it. Only the label is customizable, not the action or authority. These choices are private host-side project settings, not observations: `learning.delete` does not reset them.
+
 `bridled` includes `policy.rs` at build time. Replace this pure policy to change request classification, script recognition or the recency predictor. It does not dispatch tools, inspect files or receive grants. Evidence is observational, never authorization. As with other project state, treat imported or edited databases as untrusted.
 
 Use the local daemon socket with a mounted `path`; these methods are not exported to the editor or run bridge:

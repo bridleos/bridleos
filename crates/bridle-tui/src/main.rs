@@ -224,7 +224,7 @@ fn draw_ui(frame: &mut Frame, app: &AppState) {
             (
                 "Review project view",
                 format!(
-                    "{} · layout r{}\nClient {} · {} r{}\n{verb} {} → {} ({}, current {})\nNew permissions: {} · /apply or /deny",
+                    "{} · layout r{}\nClient {} · {} r{}\n{verb} {} → {} ({}, current {})\nNew permissions: {} · /apply or /deny{}",
                     target["view"],
                     p["base"],
                     target["client"],
@@ -234,22 +234,39 @@ fn draw_ui(frame: &mut Frame, app: &AppState) {
                     button["action"],
                     button["theme"],
                     button["binding"].as_str().unwrap_or("?"),
-                    p["permissions"]
+                    p["permissions"],
+                    p["reason"]
+                        .as_str()
+                        .map(|s| format!("\n{s}"))
+                        .unwrap_or_default()
                 ),
             )
         }
-        InputMode::Chat => (
-            "Chat",
-            app.chat
-                .turns
-                .iter()
-                .rev()
-                .take(usize::from(right[0].height.saturating_sub(2)) / 2)
-                .rev()
-                .cloned()
-                .collect::<Vec<_>>()
-                .join("\n"),
-        ),
+        InputMode::Chat => {
+            (
+                "Chat",
+                app.chat
+                    .suggestion
+                    .as_ref()
+                    .map(|s| format!("Suggestion: /reflect · {s}"))
+                    .into_iter()
+                    .chain(
+                        app.chat
+                            .turns
+                            .iter()
+                            .rev()
+                            .take(
+                                usize::from(right[0].height.saturating_sub(
+                                    if app.chat.suggestion.is_some() { 5 } else { 2 },
+                                )) / 2,
+                            )
+                            .rev()
+                            .cloned(),
+                    )
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            )
+        }
         InputMode::Command => (
             "Palette · command [JSON]",
             format!(
@@ -632,6 +649,24 @@ async fn run_loop(
 mod tests {
     use super::*;
     use ratatui::backend::TestBackend;
+
+    #[test]
+    fn reflection_explains_review_without_soliciting_approval() {
+        let mut app = AppState::new("songs".into());
+        app.chat.suggestion = Some("2 sessions".into());
+        let mut terminal = Terminal::new(TestBackend::new(100, 28)).unwrap();
+        terminal.draw(|f| draw_ui(f, &app)).unwrap();
+        let screen: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(screen.contains("2 sessions"));
+        assert!(screen.contains("/reflect"));
+        assert!(!screen.contains("/apply"));
+    }
 
     #[tokio::test]
     async fn keep_disclosure_on_failed_approval() {

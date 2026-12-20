@@ -57,6 +57,8 @@ pub struct Chat {
     pub draft: String,
     pub pending: Option<Value>,
     pub proposal: Option<Value>,
+    pub suggestion: Option<String>,
+    last_reflection: Option<std::time::Instant>,
     pub runs: Vec<(String, String)>,
     pub target: Option<String>,
     pub commands: Vec<String>,
@@ -127,6 +129,7 @@ impl AppState {
             if response.is_ok() || matches!(response, Err(bridle_rpc::RpcError::Remote { .. })) {
                 self.chat.draft.clear();
                 self.chat.proposal = None;
+                self.chat.suggestion = None;
             }
             response?;
             if method == "control.decline" {
@@ -135,6 +138,38 @@ impl AppState {
             return Ok(true);
         }
         let path = json!({"path":self.project_path});
+        if self.chat.draft.trim() == "/reconsider" {
+            call_daemon(
+                socket,
+                "learning.preferences",
+                json!({"path":self.project_path,"patch":{"declined":false}}),
+            )
+            .await?;
+            self.chat.draft.clear();
+            self.status_line = "Suggestion rejection cleared · /reflect to review".into();
+            return Ok(true);
+        }
+        if self.chat.draft.trim() == "/reflect" {
+            let target = call_daemon(socket, "context.current", path).await?;
+            let offer = call_daemon(
+                socket,
+                "learning.reflect",
+                json!({"path":self.project_path,"target":target}),
+            )
+            .await?;
+            self.chat.draft.clear();
+            self.chat.suggestion = None;
+            if offer["id"].is_string() {
+                self.chat.proposal = Some(offer);
+            } else if offer["suppressed"] == "declined" {
+                self.status_line = "Previously declined · /reconsider to reset".into();
+            } else if let Some(reason) = offer["suppressed"].as_str() {
+                self.status_line = format!("Suggestion paused: {reason} · learning.preferences");
+            } else {
+                self.status_line = "No pending suggestion".into();
+            }
+            return Ok(true);
+        }
         let undo = self.chat.draft.trim() == "/undo";
         if !undo {
             let services = call_daemon(socket, "service.list", path.clone()).await?;
@@ -361,6 +396,27 @@ impl AppState {
         self.chat
             .runs
             .sort_by_key(|(_, status)| status != "running");
+        // Sample the live catalog and evidence together. Replace one passive
+        // hint rather than posting chat turns or taking over the input.
+        if self
+            .chat
+            .last_reflection
+            .is_none_or(|t| t.elapsed().as_secs() >= 2)
+        {
+            self.chat.suggestion = tokio::time::timeout(
+                std::time::Duration::from_millis(150),
+                call_daemon(
+                    socket,
+                    "learning.reflect",
+                    json!({"path":self.project_path}),
+                ),
+            )
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .and_then(|v| v["reason"].as_str().map(str::to_owned));
+            self.chat.last_reflection = Some(std::time::Instant::now());
+        }
         Ok(())
     }
 

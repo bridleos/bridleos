@@ -30,13 +30,15 @@ impl Button {
         self.action == view::PREVIEW
             && self.binding == "selection"
             && matches!(self.theme.as_str(), "dark" | "light")
-            && !self.label.trim().is_empty()
-            && self.label.len() <= 40
-            && self
-                .label
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b' ')
+            && valid_label(&self.label)
     }
+}
+fn valid_label(label: &str) -> bool {
+    !label.trim().is_empty()
+        && label.len() <= 40
+        && label
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b' ')
 }
 
 #[derive(Default, Clone, Serialize, Deserialize, PartialEq)]
@@ -166,10 +168,12 @@ impl Controls {
     }
 }
 
+mod reflection;
+
 impl Daemon {
     pub(super) async fn control(&self, method: &str, params: Value) -> Result<Value, Error> {
         let path = canonical_project_path(&params)?;
-        let (plugins, session, view, store) = {
+        let (plugins, session, view, store, admin) = {
             let projects = self.projects.read().await;
             let p = projects.get(&path).ok_or_else(conflict)?;
             (
@@ -177,15 +181,24 @@ impl Daemon {
                 p.session_id.clone(),
                 p.view.clone(),
                 p.store.clone(),
+                p.learning_admin.clone(),
             )
         };
         if method == "control.decline" {
+            let _guard = admin.lock().await;
             let attempt = learning::Attempt::begin(&store, &session, "review").await;
             let mut editor = view.write().await;
             if editor.controls.staged.is_none()
                 || editor.controls.staged.as_ref() != params.get("proposal")
             {
                 return Err(conflict());
+            }
+            if params["proposal"]["origin"] == "reflection" {
+                reflection::update(
+                    &sidecar(&self.view_db, &path, "suggestions")?,
+                    &json!({"declined":true}),
+                )
+                .await?;
             }
             let staged = editor.controls.staged.take().ok_or_else(conflict)?;
             let diff = &staged["diff"];
@@ -259,6 +272,7 @@ impl Daemon {
             .ok_or_else(conflict)?;
         let api = p.api_surface.clone();
         drop(projects);
+        let _guard = admin.lock().await;
         let gateway = api.read().await;
         let mut editor = view.write().await;
         if gateway.is_none()
@@ -293,6 +307,13 @@ impl Daemon {
             .as_ref()
             .filter(|v| **v == params["proposal"] && v["base"] == base.layout.revision)
             .ok_or_else(conflict)?;
+        if proposal["origin"] == "reflection" {
+            let prefs = load(&sidecar(&self.view_db, &path, "suggestions")?)?;
+            let report = reflection::report(&store, true, &prefs).await?;
+            if report["diff"] != proposal["diff"] || report["epoch"] != proposal["epoch"] {
+                return Err(conflict());
+            }
+        }
         let mut next = if let Some(add) = proposal["diff"].get("add") {
             Snapshot {
                 layout: Layout {

@@ -201,6 +201,9 @@ async fn learning_privacy_survives_restart() {
 async fn learning_acknowledged_requests_cross_sessions() {
     let mut s = Songbook::configured(true, "runner-cli", true).await;
     let path = json!({"path":s.project});
+    let socket = s.socket.clone();
+    let reflect = || call_daemon(&socket, "learning.reflect", path.clone());
+    assert_eq!(web(&s, "learning.reflect", path.clone()).await.0, 403);
     for index in 0..2 {
         if index == 1 {
             s.restart_without_planner().await;
@@ -232,9 +235,71 @@ async fn learning_acknowledged_requests_cross_sessions() {
                 .count(),
             index
         );
+        assert_eq!(reflect().await.unwrap()["diff"], json!({}));
         assert_eq!(web(&s, "preview.applied", action).await.0, 200);
         s.finish(&run, "completed").await;
     }
+    let offer = reflect().await.unwrap();
+    assert!(!offer.to_string().contains("SECRET"));
+    assert_eq!(web(&s, "learning.preferences", path.clone()).await.0, 403);
+    assert_eq!(offer["diff"]["add"]["label"], "Stage preview");
+    assert!(offer["reason"].as_str().unwrap().contains("2 sessions"));
+    assert_eq!(reflect().await.unwrap(), offer);
+    let project = s.project.clone();
+    let prefs = |patch| {
+        call_daemon(
+            &socket,
+            "learning.preferences",
+            json!({"path":project,"patch":patch}),
+        )
+    };
+    prefs(json!({"quiet_until":4102444800i64})).await.unwrap();
+    assert_eq!(reflect().await.unwrap()["suppressed"], "quiet");
+    assert_eq!(reflect().await.unwrap()["diff"], json!({}));
+    prefs(json!({"quiet_until":0,"pinned":true})).await.unwrap();
+    assert_eq!(reflect().await.unwrap()["suppressed"], "pinned");
+    for bad in [
+        json!({"baseline":"Other"}),
+        json!({"label":"!"}),
+        json!({"label_pinned":true}),
+    ] {
+        assert!(prefs(bad).await.is_err());
+    }
+    assert_eq!(reflect().await.unwrap()["diff"], json!({}));
+    assert!(prefs(json!({"action":"exec"})).await.is_err());
+    prefs(json!({"pinned":false,"label":"Rehearsal"}))
+        .await
+        .unwrap();
+    let target = call_daemon(&socket, "context.current", path.clone())
+        .await
+        .unwrap();
+    let stage = || {
+        call_daemon(
+            &socket,
+            "learning.reflect",
+            json!({"path":project,"target":target}),
+        )
+    };
+    let proposal = stage().await.unwrap();
+    assert_eq!(proposal["diff"]["add"]["label"], "Rehearsal");
+    assert!(proposal["reason"].as_str().unwrap().contains("Rehearsal"));
+    assert_eq!(proposal["permissions"], json!([]));
+    assert_eq!(stage().await.unwrap(), proposal);
+    let confirm = |proposal: Value| {
+        call_daemon(
+            &socket,
+            "control.confirm",
+            json!({"path":project,"proposal":proposal}),
+        )
+    };
+    let mut forged = proposal.clone();
+    forged["diff"]["add"]["theme"] = json!("light");
+    assert!(confirm(forged).await.is_err());
+    assert!(
+        call_daemon(&socket, "learning.reflect", json!({"path":s.other}))
+            .await
+            .is_err()
+    );
     let data = call_daemon(&s.socket, "learning.inspect", path.clone())
         .await
         .unwrap();
@@ -266,7 +331,9 @@ async fn learning_acknowledged_requests_cross_sessions() {
     )
     .await
     .unwrap();
-    let data = call_daemon(&s.socket, "learning.inspect", path)
+    assert_eq!(reflect().await.unwrap()["diff"], json!({}));
+    assert!(confirm(proposal).await.is_err());
+    let data = call_daemon(&s.socket, "learning.inspect", path.clone())
         .await
         .unwrap();
     assert!(
@@ -275,6 +342,57 @@ async fn learning_acknowledged_requests_cross_sessions() {
             .unwrap()
             .iter()
             .any(|r| r["action"] == "song.preview" && r["feedback"] == "corrected")
+    );
+    call_daemon(
+        &socket,
+        "learning.feedback",
+        json!({"path":s.project,"id":rows[0]["id"],"feedback":"pending"}),
+    )
+    .await
+    .unwrap();
+    let staged = stage().await.unwrap();
+    call_daemon(
+        &socket,
+        "control.decline",
+        json!({"path":s.project,"proposal":staged}),
+    )
+    .await
+    .unwrap();
+    s.restart_without_planner().await;
+    assert_eq!(web(&s, "songbook.open", json!({})).await.0, 200);
+    assert_eq!(web(&s,"context.publish",json!({"client":"owner","selection":"Dawn.txt","revision":0,"dirty":true,"draft":"SECRET-DRAFT"})).await.0,200);
+    assert_eq!(reflect().await.unwrap()["diff"], json!({}));
+    assert_eq!(reflect().await.unwrap()["suppressed"], "declined");
+    prefs(json!({"declined":false})).await.unwrap();
+    assert_eq!(
+        confirm(stage().await.unwrap()).await.unwrap()["button"]["label"],
+        "Rehearsal"
+    );
+    assert_eq!(reflect().await.unwrap()["diff"], json!({}));
+    assert_eq!(
+        web(
+            &s,
+            "song.preview",
+            json!({"client":"owner","revision":1,"control":1,"text":"SECRET-DRAFT"})
+        )
+        .await
+        .0,
+        200
+    );
+    assert_eq!(reflect().await.unwrap()["metrics"]["steps_saved"], 1);
+    let undo = call_daemon(
+        &socket,
+        "control.propose",
+        json!({"path":s.project,"target":target,"undo":true}),
+    )
+    .await
+    .unwrap();
+    confirm(undo).await.unwrap();
+    let report = reflect().await.unwrap();
+    assert_eq!(report["diff"], json!({}));
+    assert_eq!(
+        report["metrics"],
+        json!({"reuse":1,"steps_saved":1,"regressions":1})
     );
 }
 
@@ -807,6 +925,16 @@ async fn reviewed_control() {
     call_daemon(&s.socket, "control.decline", deny)
         .await
         .unwrap();
+    assert_eq!(
+        call_daemon(
+            &s.socket,
+            "learning.preferences",
+            json!({"path":s.project,"patch":{}})
+        )
+        .await
+        .unwrap()["declined"],
+        false
+    );
     assert!(confirm(old).await.is_err());
     let old = propose(ask.clone()).await.unwrap();
     let (_, edited) = web(&s, "context.publish", publish(1)).await;

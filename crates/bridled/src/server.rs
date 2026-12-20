@@ -108,7 +108,7 @@ struct ActiveRunHandle {
 }
 
 struct MountedProject {
-    learning_admin: tokio::sync::Mutex<()>,
+    learning_admin: Arc<tokio::sync::Mutex<()>>,
     lockfile: Option<Lockfile>,
     session_id: String,
     initial_cursor: u64,
@@ -281,6 +281,7 @@ impl Daemon {
             "api.start" => self.handle_api_start(params).await,
             "api.stop" => self.handle_api_stop(params).await,
             "api.info" => self.handle_api_info(params).await,
+            "learning.reflect" | "learning.preferences" => self.reflect(method, params).await,
             "control.propose" | "control.confirm" | "control.decline" => self.control(method, params).await,
             "control.current" | "context.current" | "context.publish" | "songbook.open" | "song.preview" | "preview.pending" | "preview.applied" => {
                 self.handle_view(method, params).await
@@ -473,7 +474,7 @@ impl Daemon {
             path.clone(),
             MountedProject {
                 lockfile,
-                learning_admin: tokio::sync::Mutex::new(()),
+                learning_admin: Arc::default(),
                 session_id: session::new_id(),
                 initial_cursor: self.event_log.next_seq.load(Ordering::Relaxed) - 1,
                 name: project_name.clone(),

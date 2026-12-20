@@ -1,5 +1,48 @@
 //! Offline build-time policy. No IO, capabilities or execution callbacks.
 use bridle_store::learning::{Evidence, Prediction};
+use serde_json::{Value, json};
+
+pub const LABEL: &str = "Stage preview";
+pub fn reflect(history: &[Evidence], available: bool, label: &str) -> Value {
+    let mut reuse = 0;
+    let mut regressions = 0;
+    let mut sessions = std::collections::HashSet::new();
+    let mut requests = 0;
+    for e in history {
+        if e.origin == "button" && e.action == "song.preview" {
+            if e.outcome == "ok" && matches!(e.feedback.as_str(), "pending" | "accepted") {
+                reuse += 1;
+            } else {
+                regressions += 1;
+            }
+        }
+        if e.origin == "review"
+            && e.action == "control.undo"
+            && e.intent == "confirm"
+            && e.outcome == "ok"
+        {
+            regressions += 1;
+        }
+        if e.action == "song.preview"
+            && e.variant.as_deref() == Some("dark")
+            && e.origin == "request"
+            && e.intent == "temporary"
+            && e.outcome == "ok"
+            && matches!(e.feedback.as_str(), "pending" | "accepted")
+        {
+            sessions.insert(&e.session);
+            requests += 1;
+        }
+    }
+    let mut report = if available && sessions.len() >= 2 {
+        json!({"reason":format!("{requests} dark previews requested across {} sessions. Try {label} in one click; /undo to restore.", sessions.len()),
+            "diff":{"add":{"label":label,"action":"song.preview","binding":"selection","theme":"dark"}}})
+    } else {
+        json!({"diff":{}})
+    };
+    report["metrics"] = json!({"reuse":reuse,"steps_saved":reuse,"regressions":regressions});
+    report
+}
 
 /// Conservative attribution. Never infer an explicit request from what an
 /// agent chose to execute. Ambiguous objectives stay agent-originated.
