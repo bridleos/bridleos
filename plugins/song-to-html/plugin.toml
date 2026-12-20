@@ -21,6 +21,11 @@ name = "song.render"
 description = "Render a plain-text song file (inside project root) or raw text with [Chord] markers into HTML"
 input_schema = { type = "object", properties = { file = { type = "string", minLength = 1 }, text = { type = "string" }, title = { type = "string" }, theme = { type = "string", enum = ["light", "dark"] } }, additionalProperties = false }
 
+[[commands]]
+name = "song.library"
+description = "Read the bounded collection of plain text charts in charts/"
+input_schema = { type = "object", additionalProperties = false }
+
 [[views]]
 name = "song.preview"
 kind = "html"

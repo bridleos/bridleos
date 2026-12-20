@@ -120,6 +120,7 @@ impl SurfaceHandle {
 }
 
 struct GatewayState {
+    view_methods: Option<&'static [&'static str]>,
     socket_path: PathBuf,
     project_path: String,
     ui_dir: Option<PathBuf>,
@@ -142,6 +143,22 @@ pub fn generate_session_token() -> std::io::Result<String> {
 
 /// Start the `api.service` HTTP/SSE gateway in the background and return a `SurfaceHandle`.
 pub async fn start_surface(cfg: SurfaceConfig) -> std::io::Result<SurfaceHandle> {
+    start_gateway(cfg, None).await
+}
+
+/// A view has only its host-assigned RPC contract, not the general dashboard,
+/// event log, or command dispatcher. Never accept this list from a manifest.
+pub async fn start_view(
+    cfg: SurfaceConfig,
+    methods: &'static [&'static str],
+) -> std::io::Result<SurfaceHandle> {
+    start_gateway(cfg, Some(methods)).await
+}
+
+async fn start_gateway(
+    cfg: SurfaceConfig,
+    view_methods: Option<&'static [&'static str]>,
+) -> std::io::Result<SurfaceHandle> {
     let listener = TcpListener::bind(&cfg.bind_addr).await?;
     let addr = listener.local_addr()?;
     if !addr.ip().is_loopback() && !cfg.allow_non_loopback {
@@ -169,6 +186,7 @@ pub async fn start_surface(cfg: SurfaceConfig) -> std::io::Result<SurfaceHandle>
         .to_string();
 
     let state = Arc::new(GatewayState {
+        view_methods,
         socket_path: cfg.socket_path,
         project_path,
         ui_dir,
@@ -366,6 +384,16 @@ async fn handle_http(mut stream: TcpStream, state: Arc<GatewayState>) -> std::io
         reader.read_exact(&mut body).await?;
     }
 
+    if state.view_methods.is_some() && path_only.starts_with("/api/") && path_only != "/api/rpc" {
+        return write_response(
+            &mut writer_half,
+            "403 Forbidden",
+            "application/json",
+            br#"{"error":"view only"}"#,
+        )
+        .await;
+    }
+
     // 3. Streaming SSE endpoint: `GET /api/events?after=0&topic=...`
     if method == "GET" && path_only == "/api/events" {
         return handle_sse(writer_half, state, &headers, &query).await;
@@ -449,7 +477,11 @@ async fn handle_rpc_proxy(
         .await;
     };
 
-    if !ALLOWED_WEB_RPC_METHODS.contains(&rpc_method) {
+    if !state
+        .view_methods
+        .unwrap_or(ALLOWED_WEB_RPC_METHODS)
+        .contains(&rpc_method)
+    {
         let err = json!({
             "ok": false,
             "error": format!("method '{rpc_method}' is not allowed over /api/rpc")
@@ -473,6 +505,10 @@ async fn handle_rpc_proxy(
     };
     map.insert("path".into(), json!(state.project_path));
     map.insert("project_path".into(), json!(state.project_path));
+    if state.view_methods.is_some() {
+        // Reject requests still in flight after this listener is replaced.
+        map.insert("gateway".into(), json!(state.token));
+    }
 
     match call_daemon(&state.socket_path, rpc_method, rpc_params).await {
         Ok(v) => {

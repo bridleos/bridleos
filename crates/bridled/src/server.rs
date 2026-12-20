@@ -23,6 +23,7 @@ use tokio::sync::{RwLock, watch};
 use tracing::{error, info, warn};
 
 mod session;
+mod view;
 
 const MAX_BUFFERED_EVENTS: usize = 1000;
 
@@ -111,7 +112,8 @@ struct MountedProject {
     store: Arc<ProjectStore>,
     plugins: Arc<PluginManager>,
     supervisor: Arc<ProcessSupervisor>,
-    api_surface: RwLock<Option<SurfaceHandle>>,
+    api_surface: Arc<RwLock<Option<SurfaceHandle>>>,
+    view: Arc<RwLock<view::Editor>>,
     active_runs: Arc<RwLock<HashMap<String, ActiveRunHandle>>>,
 }
 
@@ -266,6 +268,9 @@ impl Daemon {
             "api.start" => self.handle_api_start(params).await,
             "api.stop" => self.handle_api_stop(params).await,
             "api.info" => self.handle_api_info(params).await,
+            "context.current" | "context.publish" | "songbook.open" | "song.preview" => {
+                self.handle_view(method, params).await
+            }
             "agent.start" => self.handle_agent_start(params).await,
             "agent.list" => self.handle_agent_list(params).await,
             "agent.status" => self.handle_agent_status(params).await,
@@ -481,7 +486,8 @@ impl Daemon {
                 store,
                 plugins: manager,
                 supervisor,
-                api_surface: RwLock::new(None),
+                api_surface: Arc::default(),
+                view: Arc::default(),
                 active_runs: Arc::new(RwLock::new(HashMap::new())),
             },
         );
@@ -665,20 +671,28 @@ impl Daemon {
             None
         };
 
-        // Shut down previous gateway if running.
-        if let Some(prev) = proj.api_surface.write().await.take() {
+        let editor = web_cfg.and_then(|w| w.ui_plugin.as_deref()) == Some("songbook-web");
+        if editor && (ui_dir.is_none() || params.get("ui_dir").is_some()) {
+            return Err((-32000, "songbook-web requires its mounted assets".into()));
+        }
+        let mut gateway = proj.api_surface.write().await;
+        if let Some(prev) = gateway.take() {
             prev.shutdown();
         }
-
-        let handle = start_surface(SurfaceConfig {
+        proj.view.write().await.reset();
+        let config = SurfaceConfig {
             socket_path,
             project_path: path.clone(),
             ui_dir,
             bind_addr,
             allow_non_loopback: false,
             auth_token: None,
-        })
-        .await
+        };
+        let handle = if editor {
+            bridle_surface::start_view(config, view::METHODS).await
+        } else {
+            start_surface(config).await
+        }
         .map_err(|e| (-32000, format!("failed to start api.service: {e}")))?;
 
         let resp = json!({
@@ -687,7 +701,7 @@ impl Daemon {
             "url": handle.url,
             "token": handle.token,
         });
-        *proj.api_surface.write().await = Some(handle);
+        *gateway = Some(handle);
         Ok(resp)
     }
 
@@ -1637,6 +1651,9 @@ impl Daemon {
     async fn handle_command_run(&self, params: Value) -> Result<Value, (i64, String)> {
         let path = canonical_project_path(&params)?;
         let command = require_str(&params, "command")?;
+        if command == "song.library" {
+            return Err((-32000, "chart collection is editor-only".into()));
+        }
         // Keep internal host/runner service commands off public `command.run`.
         for internal_prefix in ["sandbox.", "budget.", "runner."] {
             if command.starts_with(internal_prefix) {

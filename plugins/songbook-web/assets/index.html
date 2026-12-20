@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; connect-src 'self'; frame-src 'self'; base-uri 'none'; form-action 'none'">
+<title>Songbook · BridleOS</title>
+<style>
+  :root { color-scheme: dark; font: 16px system-ui; background:#16191d; color:#ecece8 }
+  body { margin: auto; padding: 3vw; max-width: 88rem }
+  header, footer { display:flex; align-items:center; flex-wrap:wrap; gap:1rem }
+  h1 { font-size:1.35rem; margin-right:auto }
+  main { display:grid; grid-template-columns:repeat(auto-fit, minmax(min(100%,22rem),1fr)); gap:1.5rem; margin:1em 0 }
+  section { display:grid; gap:.65rem; color:#a7c5c9 }
+  textarea, iframe { background:#121216; border:1px solid #3d464a; border-radius:.45rem; width:100%; height:65vh; box-sizing:border-box }
+  textarea { resize:vertical; padding:1.4rem; font:1rem/1.7 monospace; color:#fff }
+  select,button { padding:.55em .85em; border-radius:.4em; border:1px solid #536064; font:inherit; max-width:100% }
+  output { color:#ffc686 }
+  small { color:#bcbec5 }
+</style>
+<header><h1>Songbook</h1><label>Chart <select disabled></select></label><output>Opening charts…</output></header>
+<main>
+  <section><label for="source">Chord sheet</label><textarea disabled id="source" spellcheck="false"></textarea></section>
+  <section>Live preview<iframe title="Chart preview" sandbox></iframe></section>
+</main>
+<footer><button disabled>Discard draft</button><small>Drafts survive reloads in this tab. Copy your edits before closing it. Source files stay unchanged.</small></footer>
+<script type="module" src="./editor.js"></script>
+</html>

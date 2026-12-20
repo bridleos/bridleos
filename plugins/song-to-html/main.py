@@ -74,6 +74,43 @@ def render_song_html(text: str, title: str = "Untitled Song", theme: str = "ligh
 """
 
 
+def library():
+    # No caller-selected paths. Pin the directory and each file before reading.
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    directory = os.open(os.path.join(os.environ["BRIDLE_PROJECT_ROOT"], "charts"),
+                        flags | os.O_DIRECTORY)
+    charts = {}
+    remaining = 256 * 1024
+    try:
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                name = entry.name
+                if (not name.endswith(".txt") or name.startswith(".") or
+                        not name.isprintable() or not entry.is_file(follow_symlinks=False)):
+                    continue
+                if len(charts) >= 128:
+                    raise ValueError("too many charts")
+                fd = os.open(name, flags, dir_fd=directory)
+                with os.fdopen(fd, "rb") as source:
+                    meta = os.fstat(fd)
+                    if not stat.S_ISREG(meta.st_mode) or meta.st_nlink != 1 or meta.st_size > 65536:
+                        continue
+                    data = source.read(65537)
+                    if len(data) > 65536:
+                        continue
+                    try:
+                        text = data.decode("utf-8")
+                    except UnicodeDecodeError:
+                        continue
+                    if len(data) > remaining:
+                        raise ValueError("chart library size limit exceeded")
+                    remaining -= len(data)
+                    charts[name] = text
+    finally:
+        os.close(directory)
+    return charts
+
+
 def handle(req: dict):
     method = req.get("method")
     params = req.get("params") or {}
@@ -85,6 +122,8 @@ def handle(req: dict):
     if method == "command.run":
         cmd = params.get("command")
         args = params.get("args") or {}
+        if cmd == "song.library":
+            return library()
         if cmd == "song.render":
             theme = args.get("theme", "light")
             if "file" in args:

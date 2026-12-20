@@ -1,0 +1,10 @@
+[plugin]
+id = "songbook-web"
+version = "0.1.0"
+
+[runtime]
+kind = "static-assets"
+assets_dir = "./assets"
+
+[capabilities]
+allow = ["ui.view"]

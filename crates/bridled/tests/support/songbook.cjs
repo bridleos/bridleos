@@ -1,0 +1,36 @@
+// Run through browser_editor with Playwright on NODE_PATH.
+const {chromium} = require('playwright');
+const assert = require('node:assert/strict');
+
+async function test() {
+  const browser = await chromium.launch({executablePath: process.env.CHROMIUM || '/usr/bin/chromium'});
+  try {
+    const page = await browser.newPage();
+    page.setDefaultTimeout(5000);
+    page.on('pageerror', error => console.error(error));
+    await page.goto(process.env.SONGBOOK_URL);
+    const editor = page.getByRole('textbox');
+    const chart = page.getByRole('combobox');
+    const preview = page.frameLocator('iframe');
+    await preview.getByText('Morning', {exact:false}).waitFor();
+    await editor.fill('[Em]Unsaved');
+    await preview.getByText('Unsaved', {exact:false}).waitFor();
+    await chart.selectOption('Dusk.txt');
+    await preview.getByText('Night', {exact:false}).waitFor();
+    assert.equal(await editor.inputValue(), '[G]Night');
+    await chart.selectOption('Dawn.txt');
+    await page.reload();
+    await preview.getByText('Unsaved', {exact:false}).waitFor();
+    assert.equal(await editor.inputValue(), '[Em]Unsaved');
+    assert.equal(await preview.locator('.chord').innerText(), 'Em');
+    await page.evaluate(() => {
+      Storage.prototype.setItem = () => { throw new DOMException('Full', 'QuotaExceededError'); };
+    });
+    await editor.fill('[Am]Still working');
+    await preview.getByText('Still working').waitFor();
+    assert.match(await page.locator('output').innerText(), /storage full/i);
+  } finally {
+    await browser.close();
+  }
+}
+test().catch(error => {console.error(error); process.exitCode = 1});
