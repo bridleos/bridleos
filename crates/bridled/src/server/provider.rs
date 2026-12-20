@@ -27,9 +27,9 @@ const CODEX: Provider = Provider {
 const PROVIDERS: [Provider; 2] = [CLAUDE, CODEX];
 
 impl Provider {
-    fn eligible(self) -> bool {
+    fn eligible(self, core: Option<&codex::Core>) -> bool {
         // Availability is local adapter readiness, not authentication.
-        self.id == CLAUDE.id || (self.id == CODEX.id && cfg!(test))
+        self.id == CLAUDE.id || (self.id == CODEX.id && (core.is_some() || cfg!(test)))
     }
 }
 
@@ -65,6 +65,7 @@ fn route_reason(
 pub(super) async fn select(
     plugins: &PluginManager,
     params: &Value,
+    core: Option<&codex::Core>,
 ) -> Result<(Option<Provider>, Value), (i64, String)> {
     let routed = params["provider"] == "agent-router";
     let preference = params.get("preference");
@@ -100,7 +101,7 @@ pub(super) async fn select(
             let active = services
                 .iter()
                 .any(|s| s.service == p.service && s.plugin_id == p.id);
-            candidates.push(json!({"provider":p.id,"available":active,"tools":if p.eligible(){&TOOLS[..]}else{&[]},"cost_rank":ranks[p.id]}));
+            candidates.push(json!({"provider":p.id,"available":active,"tools":if p.eligible(core){&TOOLS[..]}else{&[]},"cost_rank":ranks[p.id]}));
         }
         let args = json!({"tools":TOOLS,"candidates":candidates,"preference":preference});
         let proposal = tokio::time::timeout(
@@ -113,7 +114,7 @@ pub(super) async fn select(
         // A plugin can recommend, never expand eligibility or override an operator pin.
         let p = PROVIDERS
             .into_iter()
-            .find(|p| proposal == json!({"provider":p.id}) && p.eligible())
+            .find(|p| proposal == json!({"provider":p.id}) && p.eligible(core))
             .ok_or_else(unavailable)?;
         let selected = check(plugins, proposal.get("provider")).await?;
         reason = route_reason(&candidates, p, ranks, preference).ok_or_else(unavailable)?;
@@ -121,14 +122,17 @@ pub(super) async fn select(
     } else {
         check(plugins, params.get("provider")).await?
     };
-    let route = selected
+    let mut route = selected
         .map(|p| {
             json!({
                 "provider":p.id,"destination":p.destination,"reason":reason,"tools":TOOLS,
-                "usage":"unknown","cost":"unknown","candidates":candidates,"eligible":p.eligible()
+                "usage":"unknown","cost":"unknown","candidates":candidates,"eligible":p.eligible(core)
             })
         })
         .unwrap_or(Value::Null);
+    if let Some(core) = core.filter(|_| route["provider"] == CODEX.id) {
+        route["adapter_sha256"] = json!(core.digest);
+    }
     Ok((selected, route))
 }
 
@@ -288,6 +292,41 @@ async fn bounded(
     result
 }
 
+fn codex_command(core: &codex::Core, home: &Path, cwd: &Path) -> Result<Command, Failure> {
+    let auth = home.join(".codex/auth.json");
+    // Do not silently ignore enterprise policy or select another account.
+    if Path::new("/etc/codex").try_exists().unwrap_or(true)
+        || std::env::var_os("CODEX_HOME").is_some_and(|h| Path::new(&h) != home.join(".codex"))
+        || !home.is_absolute()
+        || !home
+            .join(".codex")
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_dir())
+        || !auth.symlink_metadata().is_ok_and(|m| m.is_file())
+    {
+        return Err((
+            "provider_blocked",
+            "requires unmanaged default Codex ChatGPT file login",
+        ));
+    }
+    let mut cmd = isolated(cwd);
+    cmd.args([
+        "--share-net",
+        "--dir",
+        "/home/local/.codex",
+        "--setenv",
+        "CODEX_REFRESH_TOKEN_URL_OVERRIDE",
+        "https://127.0.0.1:0/",
+        "--ro-bind",
+    ])
+    .arg(core.binary())
+    .arg("/core")
+    .arg("--ro-bind")
+    .arg(auth)
+    .arg("/home/local/.codex/auth.json");
+    Ok(cmd)
+}
+
 fn native(home: &Path, cwd: &Path) -> Result<Command, Failure> {
     let file = home.join(CREDS);
     if !file.is_absolute() || !file.symlink_metadata().is_ok_and(|m| m.is_file()) {
@@ -336,8 +375,10 @@ while True:
             while data: data=data[os.write(1,data):]
 "#;
 
+#[allow(clippy::too_many_arguments)]
 async fn execute(
     provider: Provider,
+    _core: Option<&codex::Core>,
     grant: &Grant,
     lease: &Lease,
     plugins: &PluginManager,
@@ -423,14 +464,14 @@ async fn execute(
             authenticate(&home, lease).await?;
             native(&home, dir.path())?
         }
-        // `codex exec` 0.178 has no verified MCP-only mode. Read-only
-        // limits writes, not native reads. Never mount auth or try PATH.
         #[cfg(not(test))]
         "agent-codex" => {
-            return Err((
+            let core = _core.ok_or((
                 "provider_blocked",
-                "Codex cannot guarantee native tools are disabled; no data sent",
-            ));
+                "No pinned Codex Core adapter; native tools not isolated; no data sent",
+            ))?;
+            let home = PathBuf::from(std::env::var_os("HOME").ok_or(POLICY)?);
+            codex_command(core, &home, dir.path())?
         }
         #[cfg(test)]
         "agent-codex" => isolated(dir.path()),
@@ -442,25 +483,40 @@ async fn execute(
     cmd.arg("--ro-bind").arg(handshake).arg("/handshake");
     cmd.arg("--ro-bind").arg(socket).arg("/bridge");
     if provider.id == CODEX.id {
+        #[cfg(not(test))]
+        cmd.args(["/core", "--native"]);
         #[cfg(test)]
-        cmd.args([
-            "/usr/bin/python3",
-            "-I",
-            "-S",
-            "-c",
-            include_str!("../../tests/support/codex.py"),
-            SHIM,
-            "exec",
-            "--json",
-            "--ephemeral",
-            "--ignore-user-config",
-            "--ignore-rules",
-            "--strict-config",
-            "--sandbox",
-            "read-only",
-            "--skip-git-repo-check",
-            "-",
-        ]);
+        if let Some(core) = _core {
+            cmd.args(["--dir", "/home/local/.codex", "--ro-bind"])
+                .arg(core.binary())
+                .args([
+                    "/core",
+                    "/usr/bin/python3",
+                    "-I",
+                    "-S",
+                    "-c",
+                    include_str!("../../tests/support/core_fixture.py"),
+                ]);
+        } else {
+            cmd.args([
+                "/usr/bin/python3",
+                "-I",
+                "-S",
+                "-c",
+                include_str!("../../tests/support/codex.py"),
+                SHIM,
+                "exec",
+                "--json",
+                "--ephemeral",
+                "--ignore-user-config",
+                "--ignore-rules",
+                "--strict-config",
+                "--sandbox",
+                "read-only",
+                "--skip-git-repo-check",
+                "-",
+            ]);
+        }
     } else {
         let config = json!({"mcpServers":{"bridle":{"command":"/usr/bin/python3","args":["-I","-S","-c",SHIM]}}});
         cmd.args([CLI,"-p","--restricted","--setting-sources","","--settings",r#"{"disableAllHooks":true,"autoMemoryEnabled":false}"#,
@@ -515,6 +571,7 @@ async fn execute(
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn launch(
     provider: Provider,
+    core: Option<Arc<codex::Core>>,
     id: &str,
     objective: String,
     grant: Grant,
@@ -573,7 +630,7 @@ pub(super) async fn launch(
         let outcome = tokio::select! {biased;
             _=rx.changed()=>Err(CANCEL),
             _=tokio::time::sleep_until(deadline.into())=>Err(LIMIT),
-            r=execute(provider,&grant,&lease,&plugins,&store,&objective,cfg.max_output_bytes.min(65536))=>r,
+            r=execute(provider,core.as_deref(),&grant,&lease,&plugins,&store,&objective,cfg.max_output_bytes.min(65536))=>r,
         };
         let (status, msg, verification, error) = match outcome {
             Ok(v) => ("completed", "preview acknowledged", v, None),
@@ -612,6 +669,15 @@ pub(super) async fn launch(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn missing_codex_login_cannot_launch() {
+        use sha2::{Digest, Sha256};
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("helper");
+        std::fs::write(&path, b"reviewed").unwrap();
+        let core = codex::Core::load(&path, &format!("{:x}", Sha256::digest(b"reviewed"))).unwrap();
+        assert!(codex_command(&core, tmp.path(), tmp.path()).is_err());
+    }
     #[test]
     fn router_cannot_claim_cost_for_more_expensive_choice() {
         let candidates=PROVIDERS.map(|p|json!({"provider":p.id,"tools":TOOLS,"available":true,"cost_rank":if p.id==CLAUDE.id {2}else{1}}));

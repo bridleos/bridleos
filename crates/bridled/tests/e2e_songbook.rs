@@ -5,6 +5,27 @@ mod developer;
 #[path = "support/songbook.rs"]
 mod songbook;
 
+#[test]
+fn rejects_unreviewed_codex_before_startup() {
+    let temp = tempfile::tempdir().unwrap();
+    let test = std::process::Command::new(env!("CARGO_BIN_EXE_bridled"))
+        .arg("--global-db")
+        .arg(temp.path().join("global.db"))
+        .arg("--socket")
+        .arg(temp.path().join("daemon.sock"))
+        .args([
+            "--codex-core",
+            "/usr/bin/false",
+            "--codex-core-sha256",
+            &"0".repeat(64),
+        ])
+        .output()
+        .unwrap();
+    assert!(!test.status.success());
+    assert!(String::from_utf8_lossy(&test.stderr).contains("Codex Core digest mismatch"));
+    assert!(!temp.path().join("daemon.sock").exists());
+}
+
 #[tokio::test]
 #[ignore = "requires BRIDLE_LIVE_CODEX=synthetic-songbook and verified native tool isolation"]
 async fn live_codex() {

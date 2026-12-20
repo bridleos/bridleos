@@ -1,0 +1,32 @@
+[workspace]
+resolver = "3"
+exclude = ["upstream"]
+
+[package]
+name = "bridle-codex-core"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[profile.dev]
+debug = 0
+incremental = false
+
+[features]
+offline-test = []
+
+[dependencies]
+anyhow = "1"
+codex-core-api = { path = "upstream/codex-rs/core-api" }
+codex-extension-api = { path = "upstream/codex-rs/ext/extension-api" }
+codex-protocol = { path = "upstream/codex-rs/protocol" }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
+
+[patch.crates-io]
+# SQLx 0.9.0 excludes libsqlite3-sys 0.39. Keep its driver and Core traits on
+# the same reviewed source until a release includes transact-rs/sqlx#4502.
+sqlx-core = { git = "https://github.com/transact-rs/sqlx", rev = "10462fa4414c6c7f1ed1d39bb31678e3b726878c" }
+sqlx-sqlite = { git = "https://github.com/transact-rs/sqlx", rev = "10462fa4414c6c7f1ed1d39bb31678e3b726878c" }
+tokio-tungstenite = { git = "https://github.com/openai-oss-forks/tokio-tungstenite", rev = "7a920470d62138955446b64220c7609e46ad770e" }
+tungstenite = { git = "https://github.com/openai-oss-forks/tungstenite-rs", rev = "e19950ef7828cb311e6d51a6bedcebf0192e055c" }

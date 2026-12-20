@@ -23,6 +23,7 @@ use tokio::sync::{RwLock, watch};
 use tracing::{error, info, warn};
 
 mod bridge;
+mod codex;
 mod control;
 mod learning;
 mod provider;
@@ -125,6 +126,7 @@ struct MountedProject {
 
 /// Core state owned by `bridled`.
 pub struct Daemon {
+    codex: Option<Arc<codex::Core>>,
     view_db: PathBuf,
     _temporary_views: Option<tempfile::TempDir>,
     root_ctx: Context,
@@ -165,6 +167,7 @@ impl Daemon {
             global_store,
             view_db: global_db_path.as_ref().canonicalize().map_err(|e| e.to_string())?,
             _temporary_views: None,
+            codex: None,
             embedder: LocalHashEmbedder,
             router: ModelRouter::new(Arc::new(HybridClassifier::from_env())),
             lifecycle: session::Lifecycle::default(),
@@ -193,6 +196,7 @@ impl Daemon {
             global_store,
             view_db: views.path().join("test.db"),
             _temporary_views: Some(views),
+            codex: None,
             embedder: LocalHashEmbedder,
             router: ModelRouter::new(Arc::new(HybridClassifier::offline_only())),
             lifecycle: session::Lifecycle::default(),
@@ -786,7 +790,7 @@ impl Daemon {
             )
         };
 
-        let (selected, route) = provider::select(&plugins, &params).await?;
+        let (selected, route) = provider::select(&plugins, &params, self.codex.as_deref()).await?;
         let external = selected.is_some();
         if external && (objective.trim().is_empty() || objective.len() > 2048 || objective.contains('@') ||
             grant.as_ref().is_none_or(|g| g.tools() != provider::TOOLS)) {
@@ -1450,6 +1454,10 @@ impl Daemon {
         };
         let selected = provider::check(&plugins, event.payload.get("provider").filter(|v| !v.is_null())).await?;
         if let Some(provider) = selected {
+            if provider.id == "agent-codex" && event.payload["route"]["adapter_sha256"].as_str()
+                != self.codex.as_ref().map(|core| core.digest.as_str()) {
+                return Err((-32000, "Codex adapter changed; start a new request".into()));
+            }
             let selection = grant.as_ref().ok_or_else(|| (-32000,"missing grant".to_string()))?.selection();
             if history.iter().any(|e| e.kind == "run.approved") || params["consent"] != json!({
                 "destination":provider.destination, "data":["objective","selection metadata","preview status"],
@@ -1474,7 +1482,7 @@ impl Daemon {
         }
 
         if let Some(provider) = selected {
-            let result = provider::launch(provider, run_id, run.objective, grant.unwrap(), agent_cfg, project_ctx,
+            let result = provider::launch(provider, self.codex.clone(), run_id, run.objective, grant.unwrap(), agent_cfg, project_ctx,
                 store.clone(), plugins, active_runs, path).await;
             if result.is_err() {
                 let _ = store.transition_agent_run_status(run_id, "queued", "failed").await;

@@ -10,7 +10,7 @@ pub async fn preview(routed: bool) {
     } else {
         "agent-codex"
     };
-    let s = Songbook::with_provider(true, provider).await;
+    let s = Songbook::with_core(true, provider, false, !routed).await;
     let mut child = tokio::process::Command::new("node")
         .args(["tests/support/songbook.cjs", "bridge"])
         .env("SONGBOOK_URL", s.api["url"].as_str().unwrap())
@@ -31,6 +31,19 @@ pub async fn preview(routed: bool) {
     }
     let r = call_daemon(&s.socket, "agent.start", args).await.unwrap();
     assert_eq!(r["route"]["provider"], "agent-codex");
+    if routed {
+        assert_eq!(
+            r["route"]["adapter_sha256"].as_str(),
+            std::env::var("BRIDLE_TEST_CODEX_CORE_SHA256")
+                .ok()
+                .as_deref()
+        );
+    } else {
+        assert_eq!(
+            r["route"]["adapter_sha256"],
+            std::env::var("BRIDLE_CODEX_CORE_SHA256").unwrap()
+        );
+    }
     assert_eq!(
         r["route"]["reason"],
         if routed { "cost" } else { "explicit" }

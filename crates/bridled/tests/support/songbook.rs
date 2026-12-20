@@ -20,11 +20,17 @@ impl Drop for Songbook {
 
 impl Songbook {
     // Persistent rehearsals run the shipped host, not a per-domain test daemon.
-    async fn host(socket: PathBuf, persistent: bool) -> tokio::task::JoinHandle<()> {
+    async fn host(
+        socket: PathBuf,
+        persistent: bool,
+        live_core: bool,
+    ) -> tokio::task::JoinHandle<()> {
         if persistent {
             let home = socket.parent().unwrap();
             // This module is also compiled for nonpersistent library tests.
-            let binary = option_env!("CARGO_BIN_EXE_bridled").expect("persistent integration test");
+            let Some(binary) = option_env!("CARGO_BIN_EXE_bridled") else {
+                panic!("persistent integration test requires the shipped daemon");
+            };
             let mut child = tokio::process::Command::new(binary)
                 .arg("--socket")
                 .arg(&socket)
@@ -40,7 +46,22 @@ impl Songbook {
                 .unwrap();
             tokio::spawn(async move { assert!(child.wait().await.unwrap().success()) })
         } else {
-            let daemon = Daemon::new_in_memory().await.unwrap();
+            let mut daemon = Daemon::new_in_memory().await.unwrap();
+            if live_core {
+                assert_eq!(
+                    std::env::var("BRIDLE_LIVE_CODEX").as_deref(),
+                    Ok("synthetic-songbook")
+                );
+                let path = PathBuf::from(std::env::var_os("BRIDLE_CODEX_CORE").unwrap());
+                let pin = std::env::var("BRIDLE_CODEX_CORE_SHA256").unwrap();
+                daemon.enable_codex(&path, &pin).unwrap();
+            }
+            #[cfg(test)]
+            if let Some(path) = std::env::var_os("BRIDLE_TEST_CODEX_CORE") {
+                assert!(!live_core);
+                let pin = std::env::var("BRIDLE_TEST_CODEX_CORE_SHA256").unwrap();
+                daemon.enable_codex(&PathBuf::from(path), &pin).unwrap();
+            }
             tokio::spawn(async move { serve(daemon, socket).await.unwrap() })
         }
     }
@@ -58,12 +79,21 @@ impl Songbook {
     }
 
     pub async fn configured(with_runner: bool, provider: &str, persistent: bool) -> Self {
+        Self::with_core(with_runner, provider, persistent, false).await
+    }
+
+    pub async fn with_core(
+        with_runner: bool,
+        provider: &str,
+        persistent: bool,
+        live_core: bool,
+    ) -> Self {
         let routed = provider == "agent-router";
         let provider = if routed { "agent-codex" } else { provider };
         let seconds = if provider == "runner-cli" { 10 } else { 90 };
         let tmp = tempfile::tempdir().unwrap();
         let socket = tmp.path().join("daemon.sock");
-        let server = Self::host(socket.clone(), persistent).await;
+        let server = Self::host(socket.clone(), persistent, live_core).await;
         for _ in 0..100 {
             if socket.exists() {
                 break;
@@ -290,7 +320,7 @@ source="{0}/skills-music""#,
             )
             .unwrap();
         }
-        self.server = Self::host(self.socket.clone(), true).await;
+        self.server = Self::host(self.socket.clone(), true, false).await;
         for _ in 0..100 {
             if self.socket.exists() {
                 break;
