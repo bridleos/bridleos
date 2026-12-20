@@ -20,7 +20,7 @@ os.environ.update(HOME=str(root), XDG_CONFIG_HOME=str(root/'config'),
                   XDG_CACHE_HOME=str(root/'cache'), TOKIO_WORKER_THREADS='2')
 for key in ['DISPLAY', 'WAYLAND_DISPLAY', 'BRIDLE_SOCKET']:
     os.environ.pop(key, None)
-(root/'songs').mkdir()
+(root/'songs').mkdir(exist_ok=True)
 os.chdir(root/'songs')
 clients = []
 
@@ -53,7 +53,8 @@ class Client:
                 raise AssertionError((text, self.data[-500:]))
             if select.select([self.master], [], [], .1)[0]:
                 self.data += os.read(self.master, 65536)
-        self.data = self.data.split(text.encode(), 1)[1]
+        before, self.data = self.data.split(text.encode(), 1)
+        return before
 
     def send(self, keys):
         os.write(self.master, keys.encode())
@@ -167,6 +168,10 @@ source = "{plugins}/songbook-web"
 
 
 try:
+    if sys.argv[2:3] == ['rehearsal']:
+        from rehearsal import exercise
+        exercise(Client, call, *sys.argv[3:])
+        sys.exit(0)
     if sys.argv[2:] == ['paired']:
         paired()
         sys.exit(0)
