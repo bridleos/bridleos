@@ -4,6 +4,8 @@ mod launch;
 #[path = "../../../plugins/adaptation-planner/planner.rs"]
 mod planner;
 mod recovery;
+#[cfg(target_os = "linux")]
+mod tool;
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -47,6 +49,17 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
+    /// Find or verify a local tool. Activation requires the exact reviewed SHA-256.
+    #[cfg(target_os = "linux")]
+    Tool {
+        request: String,
+        #[arg(long, conflicts_with_all=["args", "rollback"])]
+        approve: Option<String>,
+        #[arg(long, conflicts_with="rollback")]
+        args: Option<String>,
+        #[arg(long)]
+        rollback: bool,
+    },
     /// Bootstrap `./bridle_plugins/` from `bridle.toml` (verifying `bridle.lock`) and mount the app.
     Up {
         #[arg(default_value = ".")]
@@ -476,6 +489,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err("launch options cannot be combined with a command".into());
     }
     match command {
+        #[cfg(target_os = "linux")]
+        Commands::Tool { request, approve, args, rollback } => {
+            ensure_daemon_running(&socket, cli.no_autostart).await?;
+            let _lock = launcher_lock(&socket)?;
+            let result = tool::run(&socket, &request, approve.as_deref(), args, rollback).await?;
+            print_json(&result);
+        }
         Commands::Up {
             path,
             app,

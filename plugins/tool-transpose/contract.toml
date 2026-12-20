@@ -1,0 +1,18 @@
+[plugin]
+id = "generated-transpose"
+version = "1.0.0"
+description = "Transpose bracketed chord charts without changing lyrics"
+
+[runtime]
+kind = "rpc-stdio"
+entrypoint = "/usr/bin/python3"
+args = ["-IS", "main.py"]
+
+[capabilities]
+allow = ["command.register"]
+
+[[commands]]
+name = "song.transpose"
+required_capabilities = ["process.spawn"]
+input_schema = { type = "object", required = ["chart", "semitones"], additionalProperties = false, properties = { chart = { type = "string", minLength = 1 }, semitones = { type = "integer", minimum = -12, maximum = 12 } } }
+output_schema = { type = "object", required = ["chart"], additionalProperties = false, properties = { chart = { type = "string" } } }

@@ -83,6 +83,9 @@ pub struct ServiceCatalogEntry {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PluginInspection {
     pub plugin_id: String,
+    /// Identity of the running snapshot, not of potentially edited source files.
+    #[serde(default)]
+    pub active_sha256: String,
     pub version: String,
     pub dir: String,
     pub files: BTreeMap<String, String>,
@@ -937,12 +940,12 @@ impl PluginManager {
 
     /// Inspect an active plugin's files, grants, and latest snapshot (used by agents before mutating).
     pub async fn inspect(&self, plugin_id: &str) -> Result<PluginInspection> {
-        let (version, dir) = {
+        let (version, dir, active_sha256) = {
             let active = self.active.read().await;
             let p = active
                 .get(plugin_id)
                 .ok_or_else(|| PluginError::NotFound(format!("active plugin '{plugin_id}'")))?;
-            (p.manifest.plugin.version.clone(), p.dir.clone())
+            (p.manifest.plugin.version.clone(), p.dir.clone(), p.hash.clone())
         };
 
         let (files, _) = bundle_plugin_dir(&dir)?;
@@ -958,6 +961,7 @@ impl PluginManager {
 
         Ok(PluginInspection {
             plugin_id: plugin_id.to_string(),
+            active_sha256,
             version,
             dir: dir.display().to_string(),
             files,

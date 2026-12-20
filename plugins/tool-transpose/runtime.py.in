@@ -1,0 +1,52 @@
+import json
+import re
+import sys
+
+SHIFTS = @SHIFTS@
+CHORD = re.compile(r'([A-G][b#]?)((?:maj|min|dim|aug|add|sus|m|M|6/9|[0-9+#b()-])*)(?:/([A-G][b#]?))?')
+SECTION = re.compile(r'(Verse|Pre-Chorus|Chorus|Bridge|Intro|Outro|Solo|End)( [0-9]+)?', re.I)
+
+
+def transpose(chart, semitones):
+    if type(semitones) is not int or not -12 <= semitones <= 12:
+        raise ValueError('expected integer semitones between -12 and 12')
+
+    def change(token):
+        match = CHORD.fullmatch(token[1])
+        if not match:
+            if SECTION.fullmatch(token[1]):
+                return token[0]
+            raise ValueError('unsupported chord')
+        root, suffix, bass = match.groups()
+        shift = SHIFTS[semitones % 12]
+        if root not in shift or (bass and bass not in shift):
+            raise ValueError('unsupported accidental')
+        low = '/' + shift[bass] if bass else ''
+        return '[' + shift[root] + suffix + low + ']'
+
+    if re.search(r'[\[\]]', re.sub(r'\[[^\[\]\n]*\]', '', chart)):
+        raise ValueError('unmatched bracket')
+    return re.sub(r'\[([^\[\]\n]*)\]', change, chart)
+
+
+def handle(req):
+    if req['method'] == 'plugin.init':
+        return {'ok': True}
+    if req['method'] == 'plugin.ping':
+        return 'pong'
+    if req['method'] == 'command.run' and req['params']['command'] == 'song.transpose':
+        return {'chart': transpose(**req['params']['args'])}
+    raise ValueError('unsupported method')
+
+
+for line in sys.stdin:
+    response = {'jsonrpc': '2.0', 'id': None}
+    try:
+        request = json.loads(line)
+        if isinstance(request, dict) and 'id' not in request:
+            continue
+        response['id'] = request['id']
+        response['result'] = handle(request)
+    except Exception as error:
+        response['error'] = {'code': -32000, 'message': str(error)}
+    print(json.dumps(response), flush=True)

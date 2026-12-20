@@ -2,6 +2,53 @@ use super::AppState;
 use super::call_daemon;
 use serde_json::{Value, json};
 use std::{collections::VecDeque, path::Path};
+#[path = "../../../plugins/tool-transpose/intent.rs"]
+mod intent;
+
+// Invoke only the sibling launcher, never project executables or chat-supplied
+// flags. Executable approval deliberately stays on the separate CLI path.
+fn review_command(socket: &Path, project: &str) -> std::io::Result<tokio::process::Command> {
+    let cli = std::env::current_exe()?.with_file_name("bridleos");
+    let mut cmd = tokio::process::Command::new(cli);
+    cmd.arg("--socket")
+        .arg(socket)
+        .args(["--no-autostart", "tool", intent::REQUEST])
+        .current_dir(project)
+        .kill_on_drop(true);
+    Ok(cmd)
+}
+
+async fn review_tool(socket: &Path, project: &str) -> Option<String> {
+    let mut cmd = review_command(socket, project).ok()?;
+    let output = tokio::time::timeout(std::time::Duration::from_secs(8), cmd.output())
+        .await
+        .ok()?
+        .ok()?;
+    if !output.status.success() {
+        let msg = String::from_utf8_lossy(&output.stderr);
+        let reason = if msg.contains("permission") || msg.contains("disabled plugins") {
+            "permission or configuration blocked"
+        } else {
+            "check the local catalog, bwrap and Python"
+        };
+        return Some(format!(
+            "Tool unavailable: {reason}. Run bridleos tool {} for details",
+            intent::REQUEST
+        ));
+    }
+    let reply: Value = serde_json::from_slice(&output.stdout).ok()?;
+    let request = intent::REQUEST;
+    match reply["status"].as_str()? {
+        "available" => Some(format!(
+            "Tool available: bridleos tool {request} --args JSON"
+        )),
+        "verified" => Some(format!(
+            "Isolated tests passed. Review unsandboxed process.spawn and code with bridleos tool {request}. To trust this bundle: bridleos tool {request} --approve {}",
+            reply["sha256"].as_str()?
+        )),
+        _ => None,
+    }
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct Chat {
@@ -42,6 +89,26 @@ fn preview_commands_select_only_the_requested_provider() {
         Some(("agent-claude-code", "show"))
     );
     assert_eq!(provider_request("/codex-other show"), None);
+}
+
+#[tokio::test]
+#[cfg(target_os = "linux")]
+async fn tool_request_never_becomes_consent_or_an_echo() {
+    let mut app = AppState::new("/nonexistent-project".into());
+    app.chat.draft = "Can I transpose chords? --approve yes".into();
+    let cmd = review_command(Path::new("/socket"), "/project").unwrap();
+    assert_eq!(
+        cmd.as_std().get_args().collect::<Vec<_>>(),
+        ["--socket", "/socket", "--no-autostart", "tool", "transpose"]
+    );
+    app.send(Path::new("/nonexistent-socket")).await;
+    assert!(
+        app.chat
+            .turns
+            .back()
+            .is_some_and(|t| t.contains("Tool unavailable"))
+    );
+    assert!(app.chat.draft.is_empty());
 }
 
 impl AppState {
@@ -186,6 +253,25 @@ impl AppState {
             }
             if let Err(e) = self.preview_provider(socket).await {
                 self.status_line = e.to_string();
+            }
+            return;
+        }
+        if cfg!(target_os = "linux")
+            && self.chat.proposal.is_none()
+            && intent::matches(&self.chat.draft)
+        {
+            let message = review_tool(socket, &self.project_path)
+                .await
+                .unwrap_or_else(|| {
+                    format!(
+                        "Tool unavailable. Launcher missing, timed out or invalid reply: bridleos tool {}",
+                        intent::REQUEST
+                    )
+                });
+            self.chat.draft.clear();
+            self.chat.turns.push_back(message);
+            if self.chat.turns.len() > 100 {
+                self.chat.turns.pop_front();
             }
             return;
         }

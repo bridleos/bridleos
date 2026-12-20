@@ -56,6 +56,8 @@ In a fresh music project with `charts/*.txt`, run `bridleos` in a graphical desk
 
 The button previews the selected chart in dark mode, including unsaved edits. It works offline after restart. Use `/undo` then `/apply` to remove it. The editor keeps local plaintext recovery copies, not changes to your chart files. Wait for the draft revision before closing. The local planner handles this specific request without a model. [Claude Code](plugins/agent-claude-code) is optional and asks separately before sending a request.
 
+Ask **Can you transpose chords?** in chat or run `bridleos tool transpose` to [review a local tool](plugins/tool-transpose). The Linux verifier needs Bubblewrap and Python 3. Chat cannot grant executable trust.
+
 ## Contributing
 
 See [CONTRIBUTING.md](CONTRIBUTING.md). Licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.
