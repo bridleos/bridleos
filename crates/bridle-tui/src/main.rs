@@ -1,8 +1,9 @@
+mod chat;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use bridle_rpc::{call_daemon, default_socket_path};
+use bridle_rpc::default_socket_path;
 use clap::Parser;
 use crossterm::event::{self, Event, KeyCode, KeyEventKind};
 use crossterm::execute;
@@ -18,7 +19,11 @@ use ratatui::{Frame, Terminal};
 use serde_json::{Value, json};
 
 #[derive(Debug, Parser)]
-#[command(name = "bridle-tui", version, about = "Keyboard-driven TUI thin client for Bridle")]
+#[command(
+    name = "bridle-tui",
+    version,
+    about = "Keyboard-driven TUI thin client for Bridle"
+)]
 struct Args {
     /// Project directory to inspect and control.
     #[arg(long, default_value = ".")]
@@ -27,10 +32,14 @@ struct Args {
     /// Unix socket path for bridled.
     #[arg(long)]
     socket: Option<PathBuf>,
+    /// Expected session when handed a terminal by the launcher.
+    #[arg(long)]
+    session: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum InputMode {
+    Chat,
     Normal,
     Command,
     Search,
@@ -38,6 +47,7 @@ enum InputMode {
 
 #[derive(Debug, Clone)]
 struct AppState {
+    chat: chat::Chat,
     project_path: String,
     uptime_secs: u64,
     plugins: Vec<(String, String)>,
@@ -52,6 +62,7 @@ struct AppState {
 impl AppState {
     fn new(project_path: String) -> Self {
         Self {
+            chat: chat::Chat::default(),
             project_path,
             uptime_secs: 0,
             plugins: Vec::new(),
@@ -59,7 +70,7 @@ impl AppState {
             selected_plugin: 0,
             output: "Press [R] refresh, [r] reload plugin, [u] rollback, [c] compact memory, [:] run command, [/] search memory, [q] quit.".into(),
             status_line: "Ready".into(),
-            mode: InputMode::Normal,
+            mode: InputMode::Chat,
             input_buf: String::new(),
         }
     }
@@ -91,11 +102,15 @@ fn draw_ui(frame: &mut Frame, app: &AppState) {
                 .add_modifier(Modifier::BOLD),
         ),
         Span::raw(format!(
-            "  project: {}  |  uptime: {}s  |  {}",
-            app.project_path, app.uptime_secs, app.status_line
+            "  {}  |  {}  |  {}s  |  {}",
+            app.chat.session, app.status_line, app.uptime_secs, app.project_path
         )),
     ]))
-    .block(Block::default().borders(Borders::ALL).title("Adaptive Workspace"));
+    .block(
+        Block::default()
+            .borders(Borders::ALL)
+            .title("Adaptive Workspace"),
+    );
     frame.render_widget(header, chunks[0]);
 
     // Main body: left sidebar (plugins + processes) | right output pane
@@ -128,8 +143,11 @@ fn draw_ui(frame: &mut Frame, app: &AppState) {
             })
             .collect()
     };
-    let plugins_widget = List::new(plugin_items)
-        .block(Block::default().borders(Borders::ALL).title("Plugins (j/k, r reload, u rollback)"));
+    let plugins_widget = List::new(plugin_items).block(
+        Block::default()
+            .borders(Borders::ALL)
+            .title("Plugins (j/k, r reload, u rollback)"),
+    );
     frame.render_widget(plugins_widget, left[0]);
 
     let proc_items: Vec<ListItem> = if app.processes.is_empty() {
@@ -143,33 +161,100 @@ fn draw_ui(frame: &mut Frame, app: &AppState) {
             })
             .collect()
     };
-    let procs_widget = List::new(proc_items)
-        .block(Block::default().borders(Borders::ALL).title("Processes"));
+    let procs_widget =
+        List::new(proc_items).block(Block::default().borders(Borders::ALL).title("Processes"));
     frame.render_widget(procs_widget, left[1]);
 
-    let output_widget = Paragraph::new(app.output.as_str())
+    let right = Layout::vertical([Constraint::Min(3), Constraint::Length(5)]).split(body[1]);
+    let progress = app
+        .chat
+        .runs
+        .iter()
+        .map(|(id, status)| ListItem::new(format!("{status}  {id}")))
+        .collect::<Vec<_>>();
+    frame.render_widget(
+        List::new(progress).block(Block::bordered().title("Run progress")),
+        right[1],
+    );
+    let (title, text) = match app.mode {
+        InputMode::Chat => (
+            "Chat",
+            app.chat
+                .turns
+                .iter()
+                .rev()
+                .take(usize::from(right[0].height.saturating_sub(2)) / 2)
+                .rev()
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("\n"),
+        ),
+        InputMode::Command => (
+            "Palette · command [JSON]",
+            format!(
+                "cancel [run ID] · target: {}\n{}",
+                app.chat.target.as_deref().unwrap_or("none"),
+                app.chat
+                    .commands
+                    .iter()
+                    .filter(|s| s.starts_with(&app.input_buf))
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            ),
+        ),
+        _ => ("Output / Memory", app.output.clone()),
+    };
+    let mut output_widget = Paragraph::new(text)
         .wrap(Wrap { trim: false })
-        .block(Block::default().borders(Borders::ALL).title("Output / Memory"));
-    frame.render_widget(output_widget, body[1]);
+        .block(Block::default().borders(Borders::ALL).title(title));
+    if app.mode == InputMode::Chat {
+        let scroll = output_widget
+            .line_count(right[0].width.saturating_sub(2))
+            .saturating_sub(right[0].height.into());
+        output_widget = output_widget.scroll((scroll.try_into().unwrap_or(u16::MAX), 0));
+    }
+    frame.render_widget(output_widget, right[0]);
 
     // Footer / command input bar
     let footer_text = match app.mode {
+        InputMode::Chat => format!("> {}",app.chat.draft),
         InputMode::Normal => {
-            "Keys: [j/k] select  [r] reload  [u] rollback  [c] compact  [:] run cmd  [/] search  [R] refresh  [q] quit"
+            "[i] chat  [j/k] select  [r] reload  [u] rollback  [c] compact  [:] palette  [/] search  [R] refresh  [q] quit"
                 .to_string()
         }
         InputMode::Command => format!(":{} (Enter to run, Esc to cancel)", app.input_buf),
         InputMode::Search => format!("/{} (Enter to search memory, Esc to cancel)", app.input_buf),
     };
     let footer_style = match app.mode {
+        InputMode::Chat => Style::default().fg(Color::Cyan),
         InputMode::Normal => Style::default().fg(Color::DarkGray),
         InputMode::Command => Style::default().fg(Color::Green),
         InputMode::Search => Style::default().fg(Color::Cyan),
     };
+    let offset = if app.mode == InputMode::Chat {
+        Line::from(footer_text.as_str())
+            .width()
+            .saturating_sub(chunks[2].width.saturating_sub(2).into()) as u16
+    } else {
+        0
+    };
     let footer = Paragraph::new(footer_text)
+        .scroll((0, offset))
         .style(footer_style)
-        .block(Block::default().borders(Borders::ALL));
+        .block(
+            Block::bordered().title("Enter send · Esc inspect · Ctrl-P palette · Ctrl-C detach"),
+        );
     frame.render_widget(footer, chunks[2]);
+}
+
+async fn call_daemon(socket: &Path, method: &str, params: Value) -> bridle_rpc::Result<Value> {
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        bridle_rpc::call_daemon(socket, method, params),
+    )
+    .await
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "RPC timed out; outcome unknown"))?
 }
 
 async fn refresh_state(socket: &Path, app: &mut AppState) {
@@ -180,12 +265,7 @@ async fn refresh_state(socket: &Path, app: &mut AppState) {
             .unwrap_or(0);
     }
 
-    if let Ok(list) = call_daemon(
-        socket,
-        "plugin.list",
-        json!({ "path": app.project_path }),
-    )
-    .await
+    if let Ok(list) = call_daemon(socket, "plugin.list", json!({ "path": app.project_path })).await
     {
         app.plugins = list
             .get("plugins")
@@ -209,12 +289,8 @@ async fn refresh_state(socket: &Path, app: &mut AppState) {
         app.status_line = "Project not mounted (run `bridleos init` or `bridleos mount`)".into();
     }
 
-    if let Ok(procs) = call_daemon(
-        socket,
-        "process.list",
-        json!({ "path": app.project_path }),
-    )
-    .await
+    if let Ok(procs) =
+        call_daemon(socket, "process.list", json!({ "path": app.project_path })).await
     {
         app.processes = procs
             .get("processes")
@@ -243,6 +319,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .to_string();
 
     let mut app = AppState::new(project_path);
+    let attachment =
+        call_daemon(&socket, "project.attach", json!({"path":app.project_path})).await?;
+    app.chat.session = attachment["session_id"]
+        .as_str()
+        .ok_or("missing session")?
+        .to_owned();
+    if args.session.is_some_and(|id| id != app.chat.session) {
+        return Err("session changed before handoff".into());
+    }
+    app.sync_chat(&socket).await?;
     refresh_state(&socket, &mut app).await;
 
     enable_raw_mode()?;
@@ -265,7 +351,14 @@ async fn run_loop(
     socket: &Path,
     app: &mut AppState,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let mut next_poll = std::time::Instant::now();
     loop {
+        if std::time::Instant::now() >= next_poll {
+            if let Err(e) = app.sync_chat(socket).await {
+                app.status_line = e.to_string();
+            }
+            next_poll = std::time::Instant::now() + Duration::from_millis(350);
+        }
         terminal.draw(|f| draw_ui(f, app))?;
 
         if !event::poll(Duration::from_millis(100))? {
@@ -278,8 +371,33 @@ async fn run_loop(
             continue;
         }
 
+        if key.modifiers.contains(event::KeyModifiers::CONTROL) {
+            match key.code {
+                KeyCode::Char('c') => break,
+                KeyCode::Char('p') => {
+                    app.mode = InputMode::Command;
+                    app.input_buf.clear();
+                    app.palette(socket).await;
+                }
+                _ => {}
+            }
+            continue;
+        }
         match app.mode {
+            InputMode::Chat => match key.code {
+                KeyCode::Esc => app.mode = InputMode::Normal,
+                KeyCode::Enter => {
+                    app.send(socket).await;
+                    next_poll = std::time::Instant::now();
+                }
+                KeyCode::Backspace => {
+                    app.chat.draft.pop();
+                }
+                KeyCode::Char(c) if app.chat.draft.len() < 2048 => app.chat.draft.push(c),
+                _ => {}
+            },
             InputMode::Normal => match key.code {
+                KeyCode::Char('i') => app.mode = InputMode::Chat,
                 KeyCode::Char('q') => break,
                 KeyCode::Char('j') | KeyCode::Down => {
                     if !app.plugins.is_empty() {
@@ -329,6 +447,7 @@ async fn run_loop(
                     app.output = format!("{res:#?}");
                 }
                 KeyCode::Char(':') => {
+                    app.palette(socket).await;
                     app.mode = InputMode::Command;
                     app.input_buf.clear();
                 }
@@ -355,10 +474,27 @@ async fn run_loop(
                             InputMode::Command => {
                                 let mut parts = text.trim().splitn(2, ' ');
                                 let cmd = parts.next().unwrap_or("");
-                                let args: Value = parts
-                                    .next()
-                                    .and_then(|s| serde_json::from_str(s).ok())
-                                    .unwrap_or_else(|| json!({}));
+                                match cmd {
+                                    "cancel" => {
+                                        app.cancel(socket, parts.next().map(str::trim)).await;
+                                        app.mode = InputMode::Chat;
+                                        continue;
+                                    }
+                                    "refresh" => {
+                                        refresh_state(socket, app).await;
+                                        continue;
+                                    }
+                                    "inspect" => continue,
+                                    _ => {}
+                                }
+                                let args: Value =
+                                    match serde_json::from_str(parts.next().unwrap_or("{}")) {
+                                        Ok(value) => value,
+                                        Err(e) => {
+                                            app.output = format!("Invalid command JSON: {e}");
+                                            continue;
+                                        }
+                                    };
                                 let res = call_daemon(
                                     socket,
                                     "command.run",
@@ -390,7 +526,7 @@ async fn run_loop(
                                     Err(e) => format!("Error: {e}"),
                                 };
                             }
-                            InputMode::Normal => {}
+                            InputMode::Normal | InputMode::Chat => {}
                         }
                     }
                 }
@@ -408,6 +544,33 @@ async fn run_loop(
 mod tests {
     use super::*;
     use ratatui::backend::TestBackend;
+
+    #[test]
+    fn newest_reply_and_draft_tail_survive_wrapping() {
+        for width in [67, 80, 91] {
+            let mut terminal = Terminal::new(TestBackend::new(width, 24)).unwrap();
+            let mut app = AppState::new("songs".into());
+            app.chat.turns.push_back(format!(
+                "{}{}",
+                "irregular words and lines ".repeat(10),
+                "x".repeat(1750)
+            ));
+            app.chat
+                .turns
+                .push_back("You: last\nOffline fixture: last".into());
+            app.chat.draft = format!("{}tail", "w".repeat(100));
+            terminal.draw(|f| draw_ui(f, &app)).unwrap();
+            let rendered: String = terminal
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(|c| c.symbol())
+                .collect();
+            assert!(rendered.contains("Offline fixture: last"));
+            assert!(rendered.contains("tail"));
+        }
+    }
 
     #[test]
     fn renders_tui_layout_cleanly() {

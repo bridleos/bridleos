@@ -10,6 +10,6 @@ description = "Keyboard-driven TUI thin client for the Bridle daemon."
 bridle-rpc.workspace = true
 clap.workspace = true
 crossterm.workspace = true
-ratatui.workspace = true
+ratatui = { workspace = true, features = ["unstable-rendered-line-info"] }
 serde_json.workspace = true
 tokio.workspace = true

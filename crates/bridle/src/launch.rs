@@ -1,4 +1,4 @@
-use crate::{ensure_daemon_running, launcher_lock, print_json, recovery, sibling};
+use crate::{ensure_daemon_running, launcher_lock, print_json, recovery};
 use bridle_plugin::distribution::{STANDARD, canonical};
 use bridle_plugin::{ProjectManifest, resolve_surfaces};
 use bridle_rpc::call_daemon;
@@ -65,30 +65,91 @@ pub async fn run(
         eprintln!("{message}");
     }
     if tui {
-        let binary = sibling("bridle-tui");
-        let version = Command::new(&binary)
+        terminal_client(
+            socket,
+            &path,
+            attachment["session_id"].as_str().ok_or("missing session")?,
+        )
+        .await
+        .map_err(|e| recovery::failure("tui-chat", &e.to_string()))?;
+    }
+    Ok(())
+}
+
+// Keep a copy outside the client: even SIGKILL cannot run the child's Drop.
+struct TerminalLease(rustix::termios::Termios);
+
+impl Drop for TerminalLease {
+    fn drop(&mut self) {
+        use rustix::termios::{OptionalActions, tcsetattr};
+        use std::io::Write;
+        let _ = tcsetattr(io::stdin(), OptionalActions::Now, &self.0);
+        let _ = io::stdout().write_all(b"\x1b[0m\x1b[?1049l\x1b[?25h");
+        let _ = io::stdout().flush();
+    }
+}
+
+fn surface(data: &str) -> Result<std::path::PathBuf> {
+    let manifest: serde_json::Value = serde_json::from_str(data)?;
+    let name = manifest["executable"]
+        .as_str()
+        .ok_or("missing executable")?;
+    if manifest["id"] != "tui-chat"
+        || manifest["role"] != "conversation"
+        || manifest["api"] != STANDARD.surface_api
+        || manifest["version"] != STANDARD.version
+        || !name.starts_with("bridle-")
+        || !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+    {
+        return Err("incompatible terminal surface".into());
+    }
+    // Never look in the project, preferences, or PATH for executable code.
+    Ok(env::current_exe()?.with_file_name(name))
+}
+
+async fn terminal_client(socket: &Path, path: &Path, session: &str) -> Result<()> {
+    let binary = surface(include_str!("../../../plugins/tui-chat/surface.json"))?;
+    let version = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        tokio::process::Command::new(&binary)
             .arg("--version")
-            .output()
-            .map_err(|e| recovery::failure("tui-chat", &e.to_string()))?;
-        if !version.status.success()
-            || String::from_utf8_lossy(&version.stdout).trim()
-                != format!("bridle-tui {}", STANDARD.version)
-        {
-            return Err(
-                recovery::failure("tui-chat", "incompatible terminal client version").into(),
-            );
-        }
-        let status = Command::new(binary)
-            .arg("--socket")
-            .arg(socket)
-            .arg("--project")
-            .arg(path)
-            .status()
-            .map_err(|e| recovery::failure("tui-chat", &e.to_string()))?;
-        use std::os::unix::process::ExitStatusExt;
-        if !status.success() && status.signal() != Some(2) && status.code() != Some(130) {
-            return Err(recovery::failure("tui-chat", &status.to_string()).into());
-        }
+            .kill_on_drop(true)
+            .stdin(std::process::Stdio::null())
+            .output(),
+    )
+    .await??;
+    if !version.status.success()
+        || String::from_utf8_lossy(&version.stdout).trim()
+            != format!(
+                "{} {}",
+                binary.file_name().unwrap().to_string_lossy(),
+                STANDARD.version
+            )
+    {
+        return Err("incompatible terminal client version".into());
+    }
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut terminate = signal(SignalKind::terminate())?;
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let mut hangup = signal(SignalKind::hangup())?;
+    let _lease = TerminalLease(rustix::termios::tcgetattr(io::stdin())?);
+    let mut child = tokio::process::Command::new(binary)
+        .arg("--socket")
+        .arg(socket)
+        .arg("--project")
+        .arg(path)
+        .arg("--session")
+        .arg(session)
+        .kill_on_drop(true)
+        .spawn()?;
+    let status = tokio::select! {
+        result = child.wait() => result?,
+        _ = async {tokio::select! {
+            _ = terminate.recv()=>{}, _ = interrupt.recv()=>{}, _ = hangup.recv()=>{}
+        }} => {child.kill().await?;return Err("terminal interrupted".into());}
+    };
+    if !status.success() {
+        return Err(status.to_string().into());
     }
     Ok(())
 }
