@@ -16,6 +16,16 @@ async function test() {
     await preview.getByText('Morning', {exact:false}).waitFor();
     await editor.fill('[Em]Unsaved');
     await preview.getByText('Unsaved', {exact:false}).waitFor();
+    const background = () => preview.locator('body').evaluate(el => getComputedStyle(el).backgroundColor);
+    assert.equal(await background(), 'rgb(250, 250, 248)');
+    if (process.argv[2] === 'bridge') {
+      console.log('ready');
+      await page.waitForFunction(() => document.querySelector('iframe').srcdoc.includes('#121216'));
+      await preview.getByText('Unsaved').waitFor();
+      assert.equal(await background(), 'rgb(18, 18, 22)');
+      assert.equal(await editor.inputValue(), '[Em]Unsaved');
+      await page.getByText(/Preview applied/).waitFor();
+    }
     if (paired) {
       console.log('dirty');
       await new Promise(resolve => process.stdin.once('data', resolve));
@@ -24,10 +34,12 @@ async function test() {
     }
     await chart.selectOption('Dusk.txt');
     await preview.getByText('Night', {exact:false}).waitFor();
+    assert.equal(await background(), 'rgb(250, 250, 248)');
     assert.equal(await editor.inputValue(), '[G]Night');
     await chart.selectOption('Dawn.txt');
     await page.reload();
     await preview.getByText('Unsaved', {exact:false}).waitFor();
+    assert.equal(await background(), 'rgb(250, 250, 248)');
     assert.equal(await editor.inputValue(), '[Em]Unsaved');
     assert.equal(await preview.locator('.chord').innerText(), 'Em');
     await page.evaluate(() => {

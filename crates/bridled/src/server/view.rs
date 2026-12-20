@@ -3,17 +3,69 @@
 use super::{Daemon, canonical_project_path, require_str};
 use serde_json::{Value, json};
 
-pub(super) const METHODS: &[&str] = &["songbook.open", "context.publish", "song.preview"];
+use super::bridge::Lease;
+use tokio::sync::oneshot;
+
+pub(super) const PREVIEW: &str = "song.preview";
+
+pub(super) const METHODS: &[&str] = &[
+    "songbook.open",
+    "context.publish",
+    PREVIEW,
+    "preview.pending",
+    "preview.applied",
+];
+
+struct Preview {
+    ticket: String,
+    options: Value,
+    lease: Lease,
+    rendered: bool,
+    ack: oneshot::Sender<()>,
+}
+
+impl Preview {
+    fn live(&self) -> bool {
+        self.lease.live() && !self.ack.is_closed()
+    }
+}
 
 #[derive(Default)]
 pub(super) struct Editor {
     revision: u64,
     selections: Vec<String>,
-    current: Value,
+    pub(super) current: Value,
+    pending: Option<Preview>,
 }
 
 impl Editor {
+    pub(super) fn request_preview(
+        &mut self,
+        options: Value,
+        lease: Lease,
+    ) -> Result<oneshot::Receiver<()>, &'static str> {
+        if self.pending.as_ref().is_some_and(Preview::live) {
+            return Err("preview busy");
+        }
+        let (ack, rx) = oneshot::channel();
+        self.pending = Some(Preview {
+            ticket: bridle_surface::generate_session_token().map_err(|_| "ticket unavailable")?,
+            options,
+            lease,
+            rendered: false,
+            ack,
+        });
+        Ok(rx)
+    }
+
+    fn ticket(&mut self, params: &Value) -> Option<&mut Preview> {
+        self.pending.as_mut().filter(|p| {
+            p.live() && params["ticket"] == p.ticket && self.current["client"] == params["client"]
+        })
+    }
+
     pub(super) fn reset(&mut self) {
+        self.pending = None;
         self.selections.clear();
         self.current = Value::Null;
     }
@@ -95,6 +147,7 @@ impl Daemon {
                 .is_some_and(|s| !names.contains_key(s))
             {
                 editor.current = Value::Null;
+                editor.pending = None;
                 editor.revision += 1;
             }
             return Ok(json!({"charts":charts,"revision":editor.revision}));
@@ -104,6 +157,23 @@ impl Daemon {
         let revision = editor.revision;
         if params["revision"].as_u64() != Some(revision) {
             return Err(stale());
+        }
+        if method == "preview.pending" {
+            if editor.current["client"] != params["client"] {
+                return Err(stale());
+            }
+            return Ok(editor.pending.as_ref().filter(|p| p.live()).map_or(
+                Value::Null,
+                |p| json!({"ticket":p.ticket,"revision":revision}),
+            ));
+        }
+        if method == "preview.applied" {
+            if !editor.ticket(&params).is_some_and(|p| p.rendered) {
+                return Err(stale());
+            }
+            let pending = editor.pending.take().ok_or_else(stale)?;
+            pending.ack.send(()).map_err(|_| stale())?;
+            return Ok(json!(true));
         }
         if method == "context.publish" {
             let client = require_str(&params, "client")?;
@@ -119,6 +189,7 @@ impl Daemon {
                 return Err((-32602, "invalid editor context".into()));
             }
             editor.revision += 1;
+            editor.pending = None;
             editor.current = json!({
                 "view": "songbook.editor", "client": client, "selection": selection,
                 "dirty": params["dirty"], "revision": editor.revision, "actions": ["song.preview"]
@@ -130,21 +201,34 @@ impl Daemon {
             .and_then(|name| name.strip_suffix(".txt"))
             .ok_or_else(stale)?
             .to_owned();
+        let requested = params.get("ticket").is_some();
+        let mut args = if requested {
+            let options = &editor.ticket(&params).ok_or_else(stale)?.options;
+            json!({"theme":options["theme"]})
+        } else {
+            json!({})
+        };
         drop(editor);
         drop(gateway);
         let text = require_str(&params, "text")?;
         if text.len() > 65536 {
             return Err((-32602, "draft exceeds 64 KiB".into()));
         }
-        let args = json!({"text":text,"title":title,"theme":"dark"});
+        args["text"] = json!(text);
+        args["title"] = json!(title);
         let rendered = plugins
             .call_command("song.render", args)
             .await
             .map_err(|_| (-32000, "preview failed".to_string()))?;
         let _gateway = active().await?;
-        if view.read().await.revision != revision {
+        let mut editor = view.write().await;
+        if editor.revision != revision {
             return Err(stale());
         }
-        Ok(json!({"html":require_str(&rendered,"html")?,"revision":revision}))
+        let html = require_str(&rendered, "html")?;
+        if requested {
+            editor.ticket(&params).ok_or_else(stale)?.rendered = true;
+        }
+        Ok(json!({"html":html,"revision":revision}))
     }
 }

@@ -22,6 +22,7 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{RwLock, watch};
 use tracing::{error, info, warn};
 
+mod bridge;
 mod session;
 mod view;
 
@@ -268,7 +269,7 @@ impl Daemon {
             "api.start" => self.handle_api_start(params).await,
             "api.stop" => self.handle_api_stop(params).await,
             "api.info" => self.handle_api_info(params).await,
-            "context.current" | "context.publish" | "songbook.open" | "song.preview" => {
+            "context.current" | "context.publish" | "songbook.open" | "song.preview" | "preview.pending" | "preview.applied" => {
                 self.handle_view(method, params).await
             }
             "agent.start" => self.handle_agent_start(params).await,
@@ -759,7 +760,8 @@ impl Daemon {
             .and_then(Value::as_bool)
             .unwrap_or(false);
 
-        let (agent_cfg, project_ctx, store, plugins, active_runs) = {
+        let target = params.get("bridge");
+        let (agent_cfg, project_ctx, store, plugins, active_runs, grant, session) = {
             let projects = self.projects.read().await;
             let proj = projects
                 .get(&path)
@@ -770,6 +772,11 @@ impl Daemon {
                 proj.store.clone(),
                 proj.plugins.clone(),
                 proj.active_runs.clone(),
+                match target {
+                    Some(t) => Some(bridge::Grant::capture(proj, t).await?),
+                    None => None,
+                },
+                proj.session_id.clone(),
             )
         };
 
@@ -848,13 +855,13 @@ impl Daemon {
                 )
                 .await
                 .map_err(|e| (-32000, e.to_string()))?;
-            let _ = store
-                .append_run_event(
-                    &run_id,
-                    "run.blocked",
-                    &json!({ "reason": "explicit approval required before launching confined run" }),
-                )
-                .await;
+            if let Err(error) = store.append_run_event(&run_id, "run.blocked", &json!({
+                "reason": "explicit approval required before launching confined run",
+                "target":target, "session":session
+            })).await {
+                let _ = store.transition_agent_run_status(&run_id, "blocked", "failed").await;
+                return Err((-32000, error.to_string()));
+            }
             project_ctx.emit(Event::new(
                 "agent.run.blocked",
                 "bridled",
@@ -891,6 +898,7 @@ impl Daemon {
                 &path,
                 &run_id,
                 &objective,
+                grant,
                 agent_cfg,
                 project_ctx,
                 store,
@@ -913,6 +921,7 @@ impl Daemon {
         path: &Path,
         run_id: &str,
         objective: &str,
+        grant: Option<bridge::Grant>,
         agent_cfg: bridle_plugin::AgentConfig,
         project_ctx: Context,
         store: Arc<ProjectStore>,
@@ -1044,6 +1053,7 @@ impl Daemon {
                 };
                 let planning = plugins.call_service_command("agent.runner", "runner.plan", json!({
                     "run_id":run_id_bg,"objective":objective_bg,"runner_cmd":agent_cfg.runner_cmd,
+                    "tools": grant.as_ref().map_or(&[][..], |g| g.tools()),
                     "timeout_secs":agent_cfg.max_runtime_seconds,"max_output_bytes":agent_cfg.max_output_bytes
                 }));
                 let result = tokio::select! {
@@ -1065,18 +1075,19 @@ impl Daemon {
                     return Err(invalid());
                 }
                 // Only the host can launch a plan, always inside bwrap.
-                plugins.call_service_command(
-                "exec.sandbox",
-                "sandbox.exec",
-                json!({
+                let exec = json!({
                     "workspace": workspace,
                     "cmd": plan.argv,
                     "run_id": run_id_bg,
                     "objective": objective_bg,
                     "timeout_secs": agent_cfg.max_runtime_seconds,
                     "max_output_bytes": agent_cfg.max_output_bytes,
-                }),
-            ).await
+                });
+                if let Some(grant) = &grant {
+                    grant.execute(&plugins, &store, exec, cancellation.clone(), started).await
+                } else {
+                    plugins.call_service_command("exec.sandbox", "sandbox.exec", exec).await
+                }
             };
             tokio::pin!(run_fut);
 
@@ -1376,7 +1387,39 @@ impl Daemon {
             .map_err(|e| (-32000, e.to_string()))?
             .ok_or_else(|| (-32004, format!("run not found: {run_id}")))?;
 
-        // Atomic CAS `blocked -> queued` BEFORE any await so concurrent double-clicks or
+        // Never recreate a grant from the current selection. Legacy approval
+        // records without a target authorize only a normal confined command.
+        let history = store.list_run_events(run_id, 0, 100).await
+            .map_err(|e| (-32000, e.to_string()))?;
+        let event = history.iter().find(|e| e.kind == "run.blocked")
+            .ok_or_else(|| (-32000, "missing approval request".to_string()))?;
+        let grant = if event.payload["target"].is_null() {
+            None
+        } else {
+            let projects = self.projects.read().await;
+            let captured = match projects.get(&path) {
+                Some(p) if p.session_id == event.payload["session"] && Arc::ptr_eq(&plugins, &p.plugins) => {
+                    bridge::Grant::capture(p, &event.payload["target"]).await
+                }
+                _ => Err((-32000, "expired session".to_string())),
+            };
+            drop(projects);
+            match captured {
+                Ok(grant) => Some(grant),
+                Err(err) => {
+                    if store.transition_agent_run_status(run_id, "blocked", "cancelled").await
+                        .map_err(|e| (-32000, e.to_string()))? {
+                        let _ = store.append_run_event(run_id, "run.finished",
+                            &json!({"status":"cancelled", "error":err.1})).await;
+                        project_ctx.emit(Event::new("agent.run.updated", "bridled", json!({
+                            "project_path":path, "run_id":run_id, "status":"cancelled"
+                        })));
+                    }
+                    return Err(err);
+                }
+            }
+        };
+        // Atomic CAS `blocked -> queued` so concurrent double-clicks or
         // approve-vs-deny races can never launch two runs.
         let claimed = store
             .transition_agent_run_status(run_id, "blocked", "queued")
@@ -1397,6 +1440,7 @@ impl Daemon {
                 &path,
                 run_id,
                 &run.objective,
+                grant,
                 agent_cfg,
                 project_ctx,
                 store.clone(),

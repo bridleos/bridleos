@@ -3,6 +3,7 @@
 
 pub mod author;
 pub mod bootstrap;
+pub mod bridge;
 pub mod distribution;
 pub mod error;
 pub mod manager;

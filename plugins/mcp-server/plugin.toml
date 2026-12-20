@@ -1,0 +1,18 @@
+[plugin]
+id = "mcp-server"
+version = "0.1.0"
+description = "MCP protocol and discovery for a scoped Bridle view"
+
+[runtime]
+kind = "rpc-stdio"
+entrypoint = "python3"
+args = ["-I", "main.py"]
+provide = ["mcp.server"]
+
+[capabilities]
+allow = ["command.register", "process.spawn"]
+
+[[commands]]
+name = "mcp.describe"
+description = "Build initialization and discovery results, without authority to invoke tools"
+input_schema = { type = "object", additionalProperties = false }

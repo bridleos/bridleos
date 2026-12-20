@@ -34,6 +34,33 @@ async function openEditor() {
   let generation = 0;
   let publishing = Promise.resolve();
   let timer;
+  let rendered = -1;
+
+  // Poll only after this generation's automatic preview has finished. A
+  // pending edit must not be rendered under the previous host revision.
+  async function checkPreview() {
+    const local = generation;
+    const previous = preview.srcdoc;
+    let installed = false;
+    let delay = 300;
+    try {
+      if (local !== rendered) return;
+      const pending = await rpc('preview.pending', {client, revision});
+      if (!pending || local !== generation || revision !== pending.revision) return;
+      const target = {client, revision, ticket: pending.ticket};
+      const result = await rpc('song.preview', {...target, text: source.value});
+      if (local !== generation || result.revision !== revision) return;
+      preview.srcdoc = result.html;
+      installed = true;
+      await rpc('preview.applied', target);
+      if (local === generation) status.textContent += ' · Preview applied';
+    } catch {
+      if (installed && local === generation) preview.srcdoc = previous;
+      delay = 2000;
+    } finally {
+      setTimeout(checkPreview, delay);
+    }
+  }
 
   function update() {
     const selection = chart.value;
@@ -62,7 +89,10 @@ async function openEditor() {
       timer = setTimeout(async () => {
         try {
           const result = await rpc('song.preview', {revision, text});
-          if (local === generation && result.revision === revision) preview.srcdoc = result.html;
+          if (local === generation && result.revision === revision) {
+            preview.srcdoc = result.html;
+            rendered = local;
+          }
         } catch {
           if (local === generation) status.textContent = 'Preview unavailable. Check size (64 KiB) or reload.';
         }
@@ -92,6 +122,7 @@ async function openEditor() {
   });
   chart.disabled = source.disabled = false;
   select();
+  checkPreview();
 }
 
 openEditor().catch(error => { status.textContent = error.message; });

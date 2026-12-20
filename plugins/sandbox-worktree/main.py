@@ -2,6 +2,7 @@ import json
 import os
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -177,13 +178,32 @@ def cmd_exec(args):
             }
 
     bwrap_argv = bwrap_cmd_for(ws, cmd, objective=objective)
-    proc = subprocess.Popen(
-        bwrap_argv,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        start_new_session=True,
-    )
+    # Connect once, before entering the namespace. Only this private duplex
+    # descriptor survives as fd 0; no listener or host path is mounted.
+    bridge = None
+    try:
+        if 'mcp_endpoint' in args:
+            endpoint = args['mcp_endpoint']
+            parent, filename = os.path.split(endpoint)
+            nonce = args['mcp_nonce']
+            if (not run_id or not os.path.isabs(endpoint) or filename != 'mcp'
+                    or not os.path.basename(parent).startswith('bridle-mcp-')
+                    or os.path.realpath(endpoint) != endpoint
+                    or len(nonce) != 32 or any(c not in '0123456789abcdef' for c in nonce)):
+                raise ValueError('invalid private bridge endpoint')
+            bridge = socket.socket(socket.AF_UNIX)
+            bridge.connect(endpoint)
+            bridge.sendall(nonce.encode('ascii'))
+        proc = subprocess.Popen(
+            bwrap_argv,
+            stdin=bridge.fileno() if bridge else subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+        )
+    finally:
+        if bridge:
+            bridge.close()
 
     with LOCK:
         if run_id:

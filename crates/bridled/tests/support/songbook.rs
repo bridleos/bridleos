@@ -20,6 +20,10 @@ impl Drop for Songbook {
 
 impl Songbook {
     pub async fn start() -> Self {
+        Self::fixture(false).await
+    }
+
+    pub async fn fixture(with_runner: bool) -> Self {
         let tmp = tempfile::tempdir().unwrap();
         let socket = tmp.path().join("daemon.sock");
         let daemon = Daemon::new_in_memory().await.unwrap();
@@ -73,6 +77,62 @@ source = "{0}/songbook-web"
                 ),
             )
             .unwrap();
+            if with_runner && path == &project {
+                use std::io::Write;
+                let mut file = fs::OpenOptions::new()
+                    .append(true)
+                    .open(path.join("bridle.toml"))
+                    .unwrap();
+                writeln!(
+                    file,
+                    r#"[agent]
+runner_cmd=["python3","-I","agent.py"]
+verify_cmd=["python3","-I","-c","assert open('charts/Dawn.txt').read() == '[C]Morning'"]
+max_runtime_seconds=10
+[[plugins]]
+id="sandbox-worktree"
+role="host"
+source="{0}/sandbox-worktree"
+[[plugins]]
+id="budget-default"
+role="host"
+source="{0}/budget-default"
+[[plugins]]
+id="runner-cli"
+source="{0}/runner-cli"
+[[plugins]]
+id="mcp-server"
+source="{0}/mcp-server"
+[[plugins]]
+id="skills-music"
+source="{0}/skills-music""#,
+                    plugins.display()
+                )
+                .unwrap();
+                fs::write(path.join("agent.py"), include_str!("offline_agent.py")).unwrap();
+                for args in [
+                    vec!["init", "-q"],
+                    vec!["add", "charts", "agent.py"],
+                    vec![
+                        "-c",
+                        "user.name=Fixture",
+                        "-c",
+                        "user.email=test@example.org",
+                        "commit",
+                        "-qm",
+                        "fixture",
+                    ],
+                ] {
+                    assert!(
+                        std::process::Command::new("git")
+                            .args(args)
+                            .current_dir(path)
+                            .status()
+                            .unwrap()
+                            .success()
+                    );
+                }
+            }
             bridle_plugin::materialize_plugins(
                 path,
                 &bridle_plugin::BootstrapOptions {
@@ -100,6 +160,30 @@ source = "{0}/songbook-web"
             .await
             .unwrap();
             assert_eq!(res["status"], "active");
+        }
+        if with_runner {
+            for (id, caps) in [
+                (
+                    "sandbox-worktree",
+                    json!(["process.spawn", "fs.write", "service.provide.host"]),
+                ),
+                (
+                    "budget-default",
+                    json!(["process.spawn", "service.provide.host"]),
+                ),
+                ("runner-cli", json!(["process.spawn"])),
+                ("mcp-server", json!(["process.spawn"])),
+                ("skills-music", json!(["process.spawn"])),
+            ] {
+                let res = call_daemon(
+                    &socket,
+                    "plugin.approve",
+                    json!({"path":project,"plugin_id":id,"capabilities":caps}),
+                )
+                .await
+                .unwrap();
+                assert_eq!(res["status"], "active", "{res}");
+            }
         }
         let api = call_daemon(&socket, "api.start", json!({"path":project}))
             .await

@@ -1,0 +1,23 @@
+[plugin]
+id = "skills-music"
+version = "0.1.0"
+description = "Read bundled instructions for chart previews"
+
+[runtime]
+kind = "rpc-stdio"
+entrypoint = "python3"
+args = ["-I", "main.py"]
+provide = ["skill.provider"]
+
+[capabilities]
+allow = ["command.register", "process.spawn"]
+
+[[commands]]
+name = "skill.search"
+description = "Search music instructions"
+input_schema = { type = "object", required = ["query"], properties = { query = {type="string", minLength=1} }, additionalProperties = false }
+
+[[commands]]
+name = "skill.read"
+description = "Read a music skill"
+input_schema = { type = "object", required = ["id"], properties = { id = {type="string", enum=["music.chart-preview"]} }, additionalProperties = false }
