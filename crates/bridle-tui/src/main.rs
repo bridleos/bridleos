@@ -198,11 +198,17 @@ fn draw_ui(frame: &mut Frame, app: &AppState) {
             let p = app.chat.pending.as_ref().unwrap();
             let data = &p["consent"];
             (
-                "Send once to Anthropic Claude?",
+                match data["destination"].as_str() {
+                    Some("Anthropic Claude") => "Send once to Anthropic Claude?",
+                    Some("OpenAI Codex") => "Send once to OpenAI Codex?",
+                    _ => "Unknown destination",
+                },
                 format!(
-                    "Objective: {:?}\nChart: {:?}\nAlso send revision, dirty flag and preview status.\n/send {} or /deny",
+                    "Objective: {:?}\nChart: {:?}\nAlso send revision, dirty flag and preview status.\n{} · {} · usage unknown\n/send {} or /deny",
                     data["objective"].as_str().unwrap_or_default(),
                     data["selection"].as_str().unwrap_or_default(),
+                    data["destination"].as_str().unwrap_or_default(),
+                    p["reason"].as_str().unwrap_or_default(),
                     p["run_id"].as_str().unwrap_or_default()
                 ),
             )
@@ -630,38 +636,44 @@ mod tests {
     #[tokio::test]
     async fn keep_disclosure_on_failed_approval() {
         let mut app = AppState::new("songs".into());
+        app.chat.proposal = Some(serde_json::json!({}));
         app.chat.pending = Some(serde_json::json!({"run_id":"run-123"}));
         for command in ["/send wrong", "/send run-123"] {
             app.chat.draft = command.into();
             app.send(std::path::Path::new("")).await;
+            assert_ne!(app.status_line, "Resolve the proposed change first");
             assert!(app.chat.pending.is_some());
         }
     }
 
     #[test]
     fn disclosure_prompt_names_data_and_run() {
-        let mut app = AppState::new("songs".into());
-        app.chat.pending = Some(
-            serde_json::json!({"run_id":"run-123","consent":{"selection":"Dawn.txt","objective":"Show this chart in dark mode"}}),
-        );
-        let mut terminal = Terminal::new(TestBackend::new(100, 28)).unwrap();
-        terminal.draw(|f| draw_ui(f, &app)).unwrap();
-        let screen: String = terminal
-            .backend()
-            .buffer()
-            .content()
-            .iter()
-            .map(|c| c.symbol())
-            .collect();
-        for expected in [
-            "Anthropic Claude",
-            "Dawn.txt",
-            "dark mode",
-            "preview status",
-            "/send run-123",
-            "/deny",
-        ] {
-            assert!(screen.contains(expected), "{expected}");
+        for destination in ["OpenAI Codex", "Anthropic Claude"] {
+            let mut app = AppState::new("songs".into());
+            app.chat.pending = Some(
+                serde_json::json!({"run_id":"run-123","reason":"preference","consent":{"destination":destination,"selection":"Dawn.txt","objective":"Show this chart in dark mode"}}),
+            );
+            let mut terminal = Terminal::new(TestBackend::new(100, 28)).unwrap();
+            terminal.draw(|f| draw_ui(f, &app)).unwrap();
+            let screen: String = terminal
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(|c| c.symbol())
+                .collect();
+            for expected in [
+                destination,
+                "preference",
+                "usage unknown",
+                "Dawn.txt",
+                "dark mode",
+                "preview status",
+                "/send run-123",
+                "/deny",
+            ] {
+                assert!(screen.contains(expected), "{expected}");
+            }
         }
     }
 

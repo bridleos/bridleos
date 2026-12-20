@@ -1,0 +1,18 @@
+[plugin]
+id = "agent-codex"
+version = "0.1.0"
+description = "Request a ChatGPT-backed Codex preview under host policy"
+
+[runtime]
+kind = "rpc-stdio"
+entrypoint = "python3"
+args = ["-I", "main.py"]
+provide = ["agent.runner.codex"]
+
+[capabilities]
+allow = ["command.register", "process.spawn"]
+
+[[commands]]
+name = "codex.plan"
+description = "Plan a scoped preview, never supply a command"
+input_schema = { type = "object", required = ["run_id", "objective", "tools"] }

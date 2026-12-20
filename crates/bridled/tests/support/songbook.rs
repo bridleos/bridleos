@@ -32,6 +32,8 @@ impl Songbook {
     }
 
     pub async fn configured(with_runner: bool, provider: &str, persistent: bool) -> Self {
+        let routed = provider == "agent-router";
+        let provider = if routed { "agent-codex" } else { provider };
         let seconds = if provider == "runner-cli" { 10 } else { 90 };
         let tmp = tempfile::tempdir().unwrap();
         let socket = tmp.path().join("daemon.sock");
@@ -135,6 +137,16 @@ source="{0}/skills-music""#,
                     plugins.display()
                 )
                 .unwrap();
+                if routed {
+                    for id in ["agent-claude-code", "agent-router"] {
+                        writeln!(
+                            file,
+                            "[[plugins]]\nid=\"{id}\"\nsource=\"{}/{id}\"",
+                            plugins.display()
+                        )
+                        .unwrap();
+                    }
+                }
                 fs::write(path.join("agent.py"), include_str!("offline_agent.py")).unwrap();
                 for args in [
                     vec!["init", "-q"],
@@ -213,6 +225,18 @@ source="{0}/skills-music""#,
                 .await
                 .unwrap();
                 assert_eq!(res["status"], "active", "{res}");
+            }
+        }
+        if routed {
+            for id in ["agent-claude-code", "agent-router"] {
+                let res = call_daemon(
+                    &socket,
+                    "plugin.approve",
+                    json!({"path":project,"plugin_id":id,"capabilities":["process.spawn"]}),
+                )
+                .await
+                .unwrap();
+                assert_eq!(res["status"], "active");
             }
         }
         let api = call_daemon(&socket, "api.start", json!({"path":project}))

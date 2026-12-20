@@ -1,0 +1,18 @@
+[plugin]
+id = "agent-router"
+version = "0.1.0"
+description = "Recommend one eligible preview provider, never launch it"
+
+[runtime]
+kind = "rpc-stdio"
+entrypoint = "python3"
+args = ["-I", "main.py"]
+provide = ["agent.router"]
+
+[capabilities]
+allow = ["command.register", "process.spawn"]
+
+[[commands]]
+name = "route.preview"
+description = "Rank available scoped adapters using operator preference and relative cost"
+input_schema = { type = "object", required = ["candidates", "tools", "preference"] }

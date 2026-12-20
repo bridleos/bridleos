@@ -1,5 +1,17 @@
+#[path = "support/codex.rs"]
+mod codex;
 #[path = "support/songbook.rs"]
 mod songbook;
+
+#[tokio::test]
+#[ignore = "requires BRIDLE_LIVE_CODEX=synthetic-songbook and verified native tool isolation"]
+async fn live_codex() {
+    assert_eq!(
+        std::env::var("BRIDLE_LIVE_CODEX").as_deref(),
+        Ok("synthetic-songbook")
+    );
+    codex::preview(false).await;
+}
 use bridle_rpc::call_daemon;
 use serde_json::{Value, json};
 use songbook::Songbook;
@@ -67,6 +79,140 @@ async fn live_claude() {
 }
 
 const GOAL: &str = "Show this chart in dark mode";
+#[tokio::test]
+async fn routed_preview_is_pinned_before_consent() {
+    let s = Songbook::with_provider(true, "agent-router").await;
+    assert_eq!(web(&s, "songbook.open", json!({})).await.0, 200);
+    assert_eq!(
+        web(
+            &s,
+            "context.publish",
+            json!({"client":"owner","revision":0,"selection":"Dawn.txt","dirty":true})
+        )
+        .await
+        .0,
+        200
+    );
+    let c = call_daemon(&s.socket, "context.current", json!({"path":s.project}))
+        .await
+        .unwrap();
+    let mut p = json!({"path":s.project,"objective":GOAL,"provider":"agent-router","preference":"agent-codex","bridge":{"client":c["client"],"revision":c["revision"],"tools":["context.current","song.preview"]}});
+    assert!(
+        call_daemon(&s.socket, "agent.start", p.clone())
+            .await
+            .is_err()
+    );
+    for (id, reason) in [
+        ("agent-codex", "explicit"),
+        ("agent-claude-code", "explicit"),
+        ("agent-router", "preference"),
+        ("agent-router", "cost"),
+        ("agent-router", "availability"),
+    ] {
+        p["provider"] = json!(id);
+        p.as_object_mut().unwrap().remove("preference");
+        p.as_object_mut().unwrap().remove("cost_rank");
+        if reason == "preference" {
+            p["preference"] = json!("agent-claude-code");
+        }
+        if reason == "cost" {
+            p["cost_rank"] = json!({"agent-codex":0,"agent-claude-code":5});
+        }
+        let r = call_daemon(&s.socket, "agent.start", p.clone())
+            .await
+            .unwrap();
+        assert_eq!(r["status"], "blocked");
+        assert_eq!(
+            r["route"]["provider"],
+            if id == "agent-codex" {
+                id
+            } else {
+                "agent-claude-code"
+            }
+        );
+        // The cheaper adapter is ineligible, so cost did not decide this route.
+        assert_eq!(
+            r["route"]["reason"],
+            if reason == "cost" {
+                "availability"
+            } else {
+                reason
+            }
+        );
+        let run = json!({"path":s.project,"run_id":r["run_id"]});
+        let trace = call_daemon(&s.socket, "agent.events", run.clone())
+            .await
+            .unwrap();
+        assert_eq!(trace["events"][0]["payload"]["route"], r["route"]);
+        assert!(
+            call_daemon(&s.socket, "agent.approve", run.clone())
+                .await
+                .is_err()
+        );
+        call_daemon(&s.socket, "agent.deny", run).await.unwrap();
+    }
+}
+#[tokio::test]
+async fn codex_policy_blocks_without_fallback() {
+    let s = Songbook::with_provider(true, "agent-codex").await;
+    assert_eq!(web(&s, "songbook.open", json!({})).await.0, 200);
+    assert_eq!(
+        web(
+            &s,
+            "context.publish",
+            json!({"client":"owner","revision":0,"selection":"Dawn.txt","dirty":true})
+        )
+        .await
+        .0,
+        200
+    );
+    let c = call_daemon(&s.socket, "context.current", json!({"path":s.project}))
+        .await
+        .unwrap();
+    let mut p = json!({"path":s.project,"objective":GOAL,"bridge":{"client":c["client"],"revision":c["revision"],"tools":["context.current","song.preview"]}});
+    for id in [
+        None,
+        Some("agent-claude-code"),
+        Some("agent-router"),
+        Some("./codex"),
+    ] {
+        if let Some(id) = id {
+            p["provider"] = json!(id);
+        }
+        assert!(
+            call_daemon(&s.socket, "agent.start", p.clone())
+                .await
+                .is_err()
+        );
+    }
+    p["provider"] = json!("agent-codex");
+    let r = call_daemon(&s.socket, "agent.start", p).await.unwrap();
+    assert_eq!(r["status"], "blocked");
+    assert_eq!(r["route"]["reason"], "explicit");
+    let mut approval = json!({"path":s.project,"run_id":r["run_id"],"consent":{"destination":"Anthropic Claude","data":["objective","selection metadata","preview status"],"objective":GOAL,"selection":"Dawn.txt"}});
+    assert!(
+        call_daemon(&s.socket, "agent.approve", approval.clone())
+            .await
+            .is_err()
+    );
+    approval["consent"]["destination"] = json!("OpenAI Codex");
+    call_daemon(&s.socket, "agent.approve", approval.clone())
+        .await
+        .unwrap();
+    let result = s.finish(&approval, "provider_blocked").await;
+    assert!(result["error"].as_str().unwrap().contains("native tools"));
+    assert_eq!(result["usage"], "unknown");
+    let events = call_daemon(&s.socket, "agent.events", approval.clone())
+        .await
+        .unwrap();
+    assert!(events.to_string().contains("codex-chatgpt"));
+    assert!(!events.to_string().contains("run.callback"));
+    assert!(
+        call_daemon(&s.socket, "agent.approve", approval)
+            .await
+            .is_err()
+    );
+}
 async fn request(s: &Songbook) -> Value {
     let c = call_daemon(&s.socket, "context.current", json!({"path":s.project}))
         .await

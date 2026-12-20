@@ -23,8 +23,8 @@ use tokio::sync::{RwLock, watch};
 use tracing::{error, info, warn};
 
 mod bridge;
-mod claude;
 mod control;
+mod provider;
 mod session;
 mod view;
 
@@ -781,19 +781,11 @@ impl Daemon {
             )
         };
 
-        let external = match params.get("provider") {
-            None => false,
-            Some(id) if id == claude::ID => true,
-            _ => return Err((-32602, "unsupported provider".into())),
-        };
-        let selected = plugins.list_services().await.into_iter()
-            .any(|s| s.service == "agent.runner" && s.plugin_id == claude::ID);
-        if selected != external {
-            return Err((-32000, "Claude Code requires explicit selection and an active agent-claude-code provider".into()));
-        }
+        let (selected, route) = provider::select(&plugins, &params).await?;
+        let external = selected.is_some();
         if external && (objective.trim().is_empty() || objective.len() > 2048 || objective.contains('@') ||
-            grant.as_ref().is_none_or(|g| g.tools() != claude::TOOLS)) {
-            return Err((-32602, "Claude requires a short objective without @ references and exactly context.current, song.preview".into()));
+            grant.as_ref().is_none_or(|g| g.tools() != provider::TOOLS)) {
+            return Err((-32602, "provider requires a short objective without @ references and exactly context.current, song.preview".into()));
         }
         if !external && agent_cfg.runner_cmd.is_empty() {
             return Err((
@@ -826,7 +818,7 @@ impl Daemon {
 
         // 2. Fail-closed: verify active providers AND live bwrap/budget health probes via service dispatch.
         let services = plugins.list_services().await;
-        for req_svc in [if external {"mcp.server"} else {"exec.sandbox"}, "policy.budget", "agent.runner"] {
+        for req_svc in [if external {"mcp.server"} else {"exec.sandbox"}, "policy.budget", selected.map_or("agent.runner",|p|p.service)] {
             if !services.iter().any(|s| s.service == req_svc) {
                 return Err((
                     -32000,
@@ -873,8 +865,9 @@ impl Daemon {
                 .await
                 .map_err(|e| (-32000, e.to_string()))?;
             if let Err(error) = store.append_run_event(&run_id, "run.blocked", &json!({
-                "reason": if external { "Anthropic Claude: disclose objective, selection metadata and preview status?" } else { "explicit approval required before launching confined run" },
-                "provider":params["provider"],
+                "reason": selected.map(|p|format!("{}: disclose objective, selection metadata and preview status?",p.destination))
+                    .unwrap_or_else(||"explicit approval required before launching confined run".into()),
+                "provider":selected.map(|p|p.id), "route":route,
                 "target":target, "session":session
             })).await {
                 let _ = store.transition_agent_run_status(&run_id, "blocked", "failed").await;
@@ -894,6 +887,7 @@ impl Daemon {
                 "run_id": run_id,
                 "status": "blocked",
                 "base_revision": "",
+                "route":route,
                 "deduplicated": false,
             }));
         }
@@ -1440,17 +1434,14 @@ impl Daemon {
                 }
             }
         };
-        let external = event.payload["provider"] == claude::ID;
-        if external != plugins.list_services().await.iter().any(|s| s.service == "agent.runner" && s.plugin_id == claude::ID) {
-            return Err((-32000, "provider changed; start a new request".into()));
-        }
-        if external {
+        let selected = provider::check(&plugins, event.payload.get("provider").filter(|v| !v.is_null())).await?;
+        if let Some(provider) = selected {
             let selection = grant.as_ref().ok_or_else(|| (-32000,"missing grant".to_string()))?.selection();
             if history.iter().any(|e| e.kind == "run.approved") || params["consent"] != json!({
-                "destination":"Anthropic Claude", "data":["objective","selection metadata","preview status"],
+                "destination":provider.destination, "data":["objective","selection metadata","preview status"],
                 "objective":run.objective,"selection":selection
             }) {
-                return Err((-32000,"new run and explicit Anthropic disclosure consent required".into()));
+                return Err((-32000,"new run and explicit provider disclosure consent required".into()));
             }
         } else if params.get("consent").is_some() {
             return Err((-32602,"not a provider disclosure request".into()));
@@ -1468,8 +1459,8 @@ impl Daemon {
             ));
         }
 
-        if external {
-            let result = claude::launch(run_id, run.objective, grant.unwrap(), agent_cfg, project_ctx,
+        if let Some(provider) = selected {
+            let result = provider::launch(provider, run_id, run.objective, grant.unwrap(), agent_cfg, project_ctx,
                 store.clone(), plugins, active_runs, path).await;
             if result.is_err() {
                 let _ = store.transition_agent_run_status(run_id, "queued", "failed").await;

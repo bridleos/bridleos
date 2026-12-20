@@ -16,6 +16,34 @@ pub struct Chat {
     cursor: u64,
 }
 
+fn provider_request(draft: &str) -> Option<(&'static str, &str)> {
+    let (command, objective) = draft.split_once(' ')?;
+    let provider = match command {
+        "/claude" => "agent-claude-code",
+        "/codex" => "agent-codex",
+        "/route" => "agent-router",
+        _ => return None,
+    };
+    Some((provider, objective))
+}
+
+#[test]
+fn preview_commands_select_only_the_requested_provider() {
+    assert_eq!(
+        provider_request("/codex show this"),
+        Some(("agent-codex", "show this"))
+    );
+    assert_eq!(
+        provider_request("/route preview"),
+        Some(("agent-router", "preview"))
+    );
+    assert_eq!(
+        provider_request("/claude show"),
+        Some(("agent-claude-code", "show"))
+    );
+    assert_eq!(provider_request("/codex-other show"), None);
+}
+
 impl AppState {
     async fn adapt(&mut self, socket: &Path) -> bridle_rpc::Result<bool> {
         if self.chat.proposal.is_some() {
@@ -75,7 +103,7 @@ impl AppState {
         Ok(true)
     }
 
-    async fn claude(&mut self, socket: &Path) -> bridle_rpc::Result<()> {
+    async fn preview_provider(&mut self, socket: &Path) -> bridle_rpc::Result<()> {
         if let Some(request) = self.chat.pending.as_ref() {
             let id = request["run_id"].as_str().unwrap_or_default();
             let decision = if self.chat.draft == format!("/send {id}") {
@@ -89,30 +117,58 @@ impl AppState {
             let params = if decision == "agent.deny" {
                 json!({"path":self.project_path, "run_id":id})
             } else {
-                request.clone()
+                json!({"path":self.project_path,"run_id":id,"consent":request["consent"]})
             };
             let result = call_daemon(socket, decision, params).await?;
             self.chat.pending = None;
             self.chat.draft.clear();
-            self.status_line =
-                format!("Claude: {}", result["status"].as_str().unwrap_or("unknown"));
+            self.status_line = format!(
+                "Preview: {}",
+                result["status"].as_str().unwrap_or("unknown")
+            );
             return Ok(());
         }
-        let objective = self.chat.draft.strip_prefix("/claude ").unwrap_or_default();
+        let Some((provider, objective)) = provider_request(&self.chat.draft) else {
+            return Ok(());
+        };
         let c = call_daemon(socket, "context.current", json!({"path":self.project_path})).await?;
         if c.is_null() {
             self.status_line = "Select a Songbook chart first".into();
             return Ok(());
         }
         let r = call_daemon(socket, "agent.start",json!({"path":self.project_path,"objective":objective,
-            "provider":"agent-claude-code","bridge":{"client":c["client"],"revision":c["revision"],"tools":["context.current","song.preview"]}})).await?;
-        if r["status"] != "blocked" || !r["run_id"].is_string() {
-            self.status_line = "Expected a pending Claude disclosure request".into();
+            "provider":provider,"bridge":{"client":c["client"],"revision":c["revision"],"tools":["context.current","song.preview"]}})).await?;
+        let route = &r["route"];
+        let destination = match route["provider"].as_str() {
+            Some("agent-codex") => "OpenAI Codex",
+            Some("agent-claude-code") => "Anthropic Claude",
+            _ => "",
+        };
+        if route["eligible"] != true
+            || r["status"] != "blocked"
+            || !r["run_id"].is_string()
+            || destination.is_empty()
+            || route["destination"] != destination
+            || (provider != "agent-router" && route["provider"] != provider)
+        {
+            if r["status"] == "blocked" && r["run_id"].is_string() && r["deduplicated"] == false {
+                call_daemon(
+                    socket,
+                    "agent.deny",
+                    json!({"path":self.project_path,"run_id":r["run_id"]}),
+                )
+                .await?;
+            }
+            self.status_line = if route["eligible"] == false {
+                "Provider blocked: native tool isolation unavailable; nothing sent".into()
+            } else {
+                "Expected a matching pending disclosure request".into()
+            };
             return Ok(());
         }
         self.chat.pending = Some(
-            json!({"path":self.project_path,"run_id":r["run_id"],"consent":{
-            "destination":"Anthropic Claude","data":["objective","selection metadata","preview status"],
+            json!({"path":self.project_path,"run_id":r["run_id"],"reason":route["reason"],"consent":{
+            "destination":destination,"data":["objective","selection metadata","preview status"],
             "objective":objective,"selection":c["selection"]}}),
         );
         self.chat.draft.clear();
@@ -123,10 +179,12 @@ impl AppState {
         if self.chat.draft.trim().is_empty() {
             return;
         }
-        if self.chat.pending.is_some()
-            || (self.chat.proposal.is_none() && self.chat.draft.starts_with("/claude "))
-        {
-            if let Err(e) = self.claude(socket).await {
+        if self.chat.pending.is_some() || provider_request(&self.chat.draft).is_some() {
+            if self.chat.pending.is_none() && self.chat.proposal.is_some() {
+                self.status_line = "Resolve the proposed change first".into();
+                return;
+            }
+            if let Err(e) = self.preview_provider(socket).await {
                 self.status_line = e.to_string();
             }
             return;
