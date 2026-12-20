@@ -58,6 +58,7 @@ pub struct Chat {
     pub pending: Option<Value>,
     pub proposal: Option<Value>,
     pub suggestion: Option<String>,
+    pub shortcut: Option<String>,
     last_reflection: Option<std::time::Instant>,
     pub runs: Vec<(String, String)>,
     pub target: Option<String>,
@@ -130,6 +131,7 @@ impl AppState {
                 self.chat.draft.clear();
                 self.chat.proposal = None;
                 self.chat.suggestion = None;
+                self.chat.last_reflection = None;
             }
             response?;
             if method == "control.decline" {
@@ -138,13 +140,37 @@ impl AppState {
             return Ok(true);
         }
         let path = json!({"path":self.project_path});
-        if self.chat.draft.trim() == "/reconsider" {
-            call_daemon(
+        if self.chat.draft.trim() == "/remove-shortcut" {
+            let prefs = call_daemon(
                 socket,
                 "learning.preferences",
-                json!({"path":self.project_path,"patch":{"declined":false}}),
+                json!({"path":self.project_path,"slot":"palette","patch":{}}),
             )
             .await?;
+            if prefs["shortcut"].is_string() {
+                call_daemon(
+                    socket,
+                    "learning.preferences",
+                    json!({"path":self.project_path,"slot":"palette","patch":{"shortcut":null,"declined":true}}),
+                )
+                .await?;
+                self.chat.shortcut = None;
+                self.status_line = "Shortcut removed · /reconsider palette to reset".into();
+            } else {
+                self.status_line = "No active shortcut".into();
+            }
+            self.chat.draft.clear();
+            return Ok(true);
+        }
+        if matches!(
+            self.chat.draft.trim(),
+            "/reconsider" | "/reconsider palette"
+        ) {
+            let mut request = json!({"path":self.project_path,"patch":{"declined":false}});
+            if self.chat.draft.trim() == "/reconsider palette" {
+                request["slot"] = json!("palette");
+            }
+            call_daemon(socket, "learning.preferences", request).await?;
             self.chat.draft.clear();
             self.status_line = "Suggestion rejection cleared · /reflect to review".into();
             return Ok(true);
@@ -403,7 +429,7 @@ impl AppState {
             .last_reflection
             .is_none_or(|t| t.elapsed().as_secs() >= 2)
         {
-            self.chat.suggestion = tokio::time::timeout(
+            let report = tokio::time::timeout(
                 std::time::Duration::from_millis(150),
                 call_daemon(
                     socket,
@@ -413,8 +439,14 @@ impl AppState {
             )
             .await
             .ok()
-            .and_then(Result::ok)
-            .and_then(|v| v["reason"].as_str().map(str::to_owned));
+            .and_then(Result::ok);
+            self.chat.suggestion = report
+                .as_ref()
+                .and_then(|v| v["reason"].as_str())
+                .map(str::to_owned);
+            if let Some(report) = report {
+                self.chat.shortcut = report["shortcut"]["label"].as_str().map(str::to_owned);
+            }
             self.chat.last_reflection = Some(std::time::Instant::now());
         }
         Ok(())

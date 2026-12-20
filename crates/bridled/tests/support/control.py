@@ -23,10 +23,37 @@ def wait(*tokens):
             data += os.read(master, 65536)
             if all(token in data for token in tokens):
                 return
-    raise AssertionError(tokens)
+    raise AssertionError([token for token in tokens if token not in data])
 
 
 try:
+    phase = sys.argv[1]
+    if phase == 'remove':
+        wait(os.environ['SESSION'].encode(), b'Ctrl-G', b'Ping')
+        os.write(master, b'/remove-shortcut\r')
+        wait(b'reconsider')
+        os.write(master, b'\x03')
+        assert tui.wait(timeout=5) == 0
+        sys.exit(0)
+    if phase == 'shortcut':
+        wait(os.environ['SESSION'].encode(), b'Ctrl-G', b'Ping')
+        os.write(master, b'\x07')
+        wait(b'Palette', b'api.health')
+        os.write(master, b'\r')
+        wait(b'healthy')
+        os.write(master, b'\x03')
+        assert tui.wait(timeout=5) == 0
+        sys.exit(0)
+    if phase in ('decline', 'api-deny', 'api-apply'):
+        api = phase.startswith('api-')
+        wait(os.environ['SESSION'].encode(), b'Suggestion', b'/reflect', b'checks' if api else b'previews', b'sessions')
+        os.write(master, b'/reflect\r')
+        wait(b'/apply', b'/deny', b'Ping' if api else b'Stage', b'api.health' if api else b'song.preview', b'permissions')
+        os.write(master, b'/apply\r' if phase == 'api-apply' else b'/deny\r')
+        wait(b'Chat', b'/remove-shortcut' if phase == 'api-apply' else b'changed')
+        os.write(master, b'\x03')
+        assert tui.wait(timeout=5) == 0
+        sys.exit(0)
     wait(b'Chat')
     if sys.argv[1] == 'chat':
         os.write(master, b'Hello world\r')

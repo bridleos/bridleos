@@ -172,6 +172,9 @@ mod reflection;
 
 impl Daemon {
     pub(super) async fn control(&self, method: &str, params: Value) -> Result<Value, Error> {
+        if method == "control.confirm" && params["proposal"]["scope"] == "palette" {
+            return self.reflect(method, params).await;
+        }
         let path = canonical_project_path(&params)?;
         let (plugins, session, view, store, admin) = {
             let projects = self.projects.read().await;
@@ -188,21 +191,32 @@ impl Daemon {
             let _guard = admin.lock().await;
             let attempt = learning::Attempt::begin(&store, &session, "review").await;
             let mut editor = view.write().await;
-            if editor.controls.staged.is_none()
-                || editor.controls.staged.as_ref() != params.get("proposal")
-            {
+            let reviewed = editor.controls.staged.as_ref().ok_or_else(conflict)?;
+            if Some(reviewed) != params.get("proposal") {
                 return Err(conflict());
             }
-            if params["proposal"]["origin"] == "reflection" {
+            let palette = reviewed["scope"] == "palette";
+            if reviewed["origin"] == "reflection" {
                 reflection::update(
-                    &sidecar(&self.view_db, &path, "suggestions")?,
+                    &sidecar(
+                        &self.view_db,
+                        &path,
+                        if palette { "palette" } else { "suggestions" },
+                    )?,
                     &json!({"declined":true}),
+                    if palette {
+                        learning::policy::PALETTE
+                    } else {
+                        learning::policy::VIEW
+                    },
                 )
                 .await?;
             }
             let staged = editor.controls.staged.take().ok_or_else(conflict)?;
             let diff = &staged["diff"];
-            let (action, change) = if diff.get("add").is_some() {
+            let (action, change) = if palette {
+                ("shortcut.add", "add")
+            } else if diff.get("add").is_some() {
                 ("control.add", "add")
             } else {
                 ("control.undo", "remove")
@@ -309,7 +323,7 @@ impl Daemon {
             .ok_or_else(conflict)?;
         if proposal["origin"] == "reflection" {
             let prefs = load(&sidecar(&self.view_db, &path, "suggestions")?)?;
-            let report = reflection::report(&store, true, &prefs).await?;
+            let report = reflection::report(&store, true, &prefs, learning::policy::VIEW).await?;
             if report["diff"] != proposal["diff"] || report["epoch"] != proposal["epoch"] {
                 return Err(conflict());
             }

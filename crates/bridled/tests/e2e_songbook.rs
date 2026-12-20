@@ -1,5 +1,7 @@
 #[path = "support/codex.rs"]
 mod codex;
+#[path = "support/developer.rs"]
+mod developer;
 #[path = "support/songbook.rs"]
 mod songbook;
 
@@ -197,8 +199,7 @@ async fn learning_privacy_survives_restart() {
         }
     }
 }
-#[tokio::test]
-async fn learning_acknowledged_requests_cross_sessions() {
+async fn repeated_previews() -> Songbook {
     let mut s = Songbook::configured(true, "runner-cli", true).await;
     let path = json!({"path":s.project});
     let socket = s.socket.clone();
@@ -245,6 +246,64 @@ async fn learning_acknowledged_requests_cross_sessions() {
     assert_eq!(offer["diff"]["add"]["label"], "Stage preview");
     assert!(offer["reason"].as_str().unwrap().contains("2 sessions"));
     assert_eq!(reflect().await.unwrap(), offer);
+    s
+}
+
+#[tokio::test]
+#[ignore = "build bridle-tui first; requires Python and bwrap"]
+async fn rehearsal_decline() {
+    let mut s = repeated_previews().await;
+    let args = json!({"path":s.project});
+    let session = call_daemon(&s.socket, "project.attach", args.clone())
+        .await
+        .unwrap();
+    terminal(&s, &s.project, &session, "decline").await;
+    s.restart_without_planner().await;
+    assert_eq!(web(&s, "songbook.open", json!({})).await.0, 200);
+    assert_eq!(web(&s,"context.publish",json!({"client":"owner","selection":"Dawn.txt","revision":0,"dirty":true,"draft":"SECRET-DRAFT"})).await.0,200);
+    let report = call_daemon(&s.socket, "learning.reflect", args)
+        .await
+        .unwrap();
+    assert_eq!(report["suppressed"], "declined");
+    assert_eq!(report["diff"], json!({}));
+    assert_eq!(
+        std::fs::read(s.project.join("charts/Dawn.txt")).unwrap(),
+        b"[C]Morning"
+    );
+    assert_eq!(
+        std::fs::read(s.project.join("charts/Dusk.txt")).unwrap(),
+        b"[G]Night"
+    );
+}
+
+async fn terminal(s: &Songbook, project: &std::path::Path, session: &Value, phase: &str) {
+    let home = s.project.parent().unwrap();
+    assert!(
+        tokio::process::Command::new("python3")
+            .args(["tests/support/control.py", phase])
+            .env(
+                "TUI",
+                std::path::Path::new(env!("CARGO_BIN_EXE_bridled")).with_file_name("bridle-tui")
+            )
+            .env("SOCKET", &s.socket)
+            .env("SESSION", session["session_id"].as_str().unwrap())
+            .env("PROJECT", project)
+            .env("HOME", home)
+            .env("XDG_CONFIG_HOME", home.join("config"))
+            .env("XDG_STATE_HOME", home.join("state"))
+            .status()
+            .await
+            .unwrap()
+            .success()
+    );
+}
+
+#[tokio::test]
+async fn learning_acknowledged_requests_cross_sessions() {
+    let mut s = repeated_previews().await;
+    let path = json!({"path":s.project});
+    let socket = s.socket.clone();
+    let reflect = || call_daemon(&socket, "learning.reflect", path.clone());
     let project = s.project.clone();
     let prefs = |patch| {
         call_daemon(

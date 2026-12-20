@@ -1799,9 +1799,10 @@ impl Daemon {
         let commands = proj.plugins.list_commands().await;
         let action = commands.iter().find(|c| c.name == command && command.len() <= 128)
             .map_or("unlisted", |c| c.name.as_str());
+        let variant = learning::policy::command_variant(&commands, action, &args);
         let result = proj.plugins.call_command(command, args).await;
         let outcome_label = if result.is_ok() { "ok" } else { "error" };
-        attempt.finish("invoke", action, None, result.is_ok(), "pending").await;
+        attempt.finish("invoke", action, variant, result.is_ok(), "pending").await;
 
         proj.project_ctx.emit(Event::new(
             "command.completed",

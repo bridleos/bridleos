@@ -19,6 +19,32 @@ impl Drop for Songbook {
 }
 
 impl Songbook {
+    // Persistent rehearsals run the shipped host, not a per-domain test daemon.
+    async fn host(socket: PathBuf, persistent: bool) -> tokio::task::JoinHandle<()> {
+        if persistent {
+            let home = socket.parent().unwrap();
+            // This module is also compiled for nonpersistent library tests.
+            let binary = option_env!("CARGO_BIN_EXE_bridled").expect("persistent integration test");
+            let mut child = tokio::process::Command::new(binary)
+                .arg("--socket")
+                .arg(&socket)
+                .arg("--global-db")
+                .arg(home.join("global.db"))
+                .env("HOME", home)
+                .env("TOKIO_WORKER_THREADS", "2")
+                .env("XDG_CONFIG_HOME", home.join("config"))
+                .env("XDG_STATE_HOME", home.join("state"))
+                .stdout(std::process::Stdio::null())
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap();
+            tokio::spawn(async move { assert!(child.wait().await.unwrap().success()) })
+        } else {
+            let daemon = Daemon::new_in_memory().await.unwrap();
+            tokio::spawn(async move { serve(daemon, socket).await.unwrap() })
+        }
+    }
+
     pub async fn start() -> Self {
         Self::fixture(false).await
     }
@@ -37,13 +63,7 @@ impl Songbook {
         let seconds = if provider == "runner-cli" { 10 } else { 90 };
         let tmp = tempfile::tempdir().unwrap();
         let socket = tmp.path().join("daemon.sock");
-        let daemon = if persistent {
-            Daemon::new(tmp.path().join("global.db")).await.unwrap()
-        } else {
-            Daemon::new_in_memory().await.unwrap()
-        };
-        let sock = socket.clone();
-        let server = tokio::spawn(async move { serve(daemon, sock).await.unwrap() });
+        let server = Self::host(socket.clone(), persistent).await;
         for _ in 0..100 {
             if socket.exists() {
                 break;
@@ -257,6 +277,7 @@ source="{0}/skills-music""#,
             .await
             .unwrap();
         (&mut self.server).await.unwrap();
+        assert!(!self.socket.exists(), "old daemon left a stale socket");
         let file = self.project.join("bridle.toml");
         let config = fs::read_to_string(&file).unwrap();
         if !config.contains("id = \"adaptation-stage\"\nenabled = false") {
@@ -269,11 +290,7 @@ source="{0}/skills-music""#,
             )
             .unwrap();
         }
-        let daemon = Daemon::new(self._tmp.path().join("global.db"))
-            .await
-            .unwrap();
-        let socket = self.socket.clone();
-        self.server = tokio::spawn(async move { serve(daemon, socket).await.unwrap() });
+        self.server = Self::host(self.socket.clone(), true).await;
         for _ in 0..100 {
             if self.socket.exists() {
                 break;

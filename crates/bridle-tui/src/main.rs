@@ -213,6 +213,26 @@ fn draw_ui(frame: &mut Frame, app: &AppState) {
                 ),
             )
         }
+        InputMode::Chat
+            if app
+                .chat
+                .proposal
+                .as_ref()
+                .is_some_and(|p| p["scope"] == "palette") =>
+        {
+            let p = app.chat.proposal.as_ref().unwrap();
+            let add = &p["diff"]["add"];
+            (
+                "Review project shortcut",
+                format!(
+                    "Add Ctrl-G: {} → prefill `{}` (Enter to run)\nNew permissions: {} · /apply or /deny\n{}",
+                    add["label"].as_str().unwrap_or_default(),
+                    add["action"].as_str().unwrap_or_default(),
+                    p["permissions"],
+                    p["reason"].as_str().unwrap_or_default()
+                ),
+            )
+        }
         InputMode::Chat if app.chat.proposal.is_some() => {
             let p = app.chat.proposal.as_ref().unwrap();
             let target = &p["target"];
@@ -242,31 +262,39 @@ fn draw_ui(frame: &mut Frame, app: &AppState) {
                 ),
             )
         }
-        InputMode::Chat => {
-            (
-                "Chat",
-                app.chat
-                    .suggestion
-                    .as_ref()
-                    .map(|s| format!("Suggestion: /reflect · {s}"))
-                    .into_iter()
-                    .chain(
-                        app.chat
-                            .turns
-                            .iter()
-                            .rev()
-                            .take(
-                                usize::from(right[0].height.saturating_sub(
-                                    if app.chat.suggestion.is_some() { 5 } else { 2 },
-                                )) / 2,
-                            )
-                            .rev()
-                            .cloned(),
-                    )
-                    .collect::<Vec<_>>()
-                    .join("\n"),
-            )
-        }
+        InputMode::Chat => (
+            "Chat",
+            app.chat
+                .suggestion
+                .as_ref()
+                .map(|s| format!("Suggestion: /reflect · {s}"))
+                .into_iter()
+                .chain(
+                    app.chat
+                        .shortcut
+                        .as_ref()
+                        .map(|label| format!("Ctrl-G · {label} · /remove-shortcut")),
+                )
+                .chain(
+                    app.chat
+                        .turns
+                        .iter()
+                        .rev()
+                        .take(
+                            usize::from(right[0].height.saturating_sub(
+                                if app.chat.suggestion.is_some() || app.chat.shortcut.is_some() {
+                                    5
+                                } else {
+                                    2
+                                },
+                            )) / 2,
+                        )
+                        .rev()
+                        .cloned(),
+                )
+                .collect::<Vec<_>>()
+                .join("\n"),
+        ),
         InputMode::Command => (
             "Palette · command [JSON]",
             format!(
@@ -473,6 +501,33 @@ async fn run_loop(
         if key.modifiers.contains(event::KeyModifiers::CONTROL) {
             match key.code {
                 KeyCode::Char('c') => break,
+                KeyCode::Char('g')
+                    if app.mode == InputMode::Chat
+                        && app.chat.shortcut.is_some()
+                        && app.chat.proposal.is_none()
+                        && app.chat.pending.is_none() =>
+                {
+                    // Prefill only. Enter still goes through normal palette validation and grants.
+                    if let Ok(Ok(report)) = tokio::time::timeout(
+                        Duration::from_millis(500),
+                        call_daemon(socket, "learning.reflect", json!({"path":app.project_path})),
+                    )
+                    .await
+                        && report["shortcut"]["label"].as_str() == app.chat.shortcut.as_deref()
+                        && let Some(action) = report["shortcut"]["action"].as_str()
+                    {
+                        if tokio::time::timeout(Duration::from_millis(500), app.palette(socket))
+                            .await
+                            .is_ok()
+                            && app.chat.commands.iter().any(|cmd| cmd == action)
+                        {
+                            app.input_buf = action.into();
+                            app.mode = InputMode::Command;
+                            continue;
+                        }
+                    }
+                    app.status_line = "Shortcut unavailable; check the command palette".into();
+                }
                 KeyCode::Char('p') => {
                     app.mode = InputMode::Command;
                     app.input_buf.clear();

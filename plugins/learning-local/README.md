@@ -2,7 +2,11 @@
 
 ## Reflect without installing anything
 
-Use `/reconsider` to clear a previous rejection without applying anything. Metrics cover the whole project preview slot, including controls added directly through the planner, not just suggestions.
+In a [developer project](../api-health/README.md), successful `api.health` commands across two mount sessions can suggest a **Ctrl-G** palette shortcut. The command must be uniquely advertised by `api-health` and invoked without arguments. Failed checks, redirects and corrected observations don't qualify. The policy counts command invocations, including scripts using `command.run`, not inferred human intent. It stores the `loopback` variant, not the port, arguments or response. Different approved ports are not separate patterns.
+
+Both bundles use the same rolling window, project preferences, rejection and explicit review. A compatible Songbook renderer takes priority if both plugins are present. Without a view, use `target: null` to stage the palette suggestion. `/apply` saves a private label only. **Ctrl-G** fills the palette; **Enter** runs the displayed command with the usual permission checks. `/remove-shortcut` clears it and suppresses the suggestion until `/reconsider palette`. Pausing learning doesn't remove an approved shortcut. Preview reuse metrics below don't measure palette invocations.
+
+Use `/reconsider` to clear a previous rejection without applying anything. `learning.preferences` defaults to the current suggestion slot. Use `slot: "view"` or `slot: "palette"` to address one explicitly, including when a provider is missing. Each keeps independent labels, pins, quiet periods and declines. A previously approved shortcut remains usable alongside the renderer while its provider is active. Metrics cover the whole project preview slot, including controls added directly through the planner, not just suggestions.
 
 The chat TUI samples `learning.reflect` about every two seconds. A single passive hint follows changes to evidence, active editor, renderer availability and user preferences; it never sends a prompt or changes focus. `/reflect` requests review now. `/apply` confirms the exact project-view diff; `/deny` remembers the rejection. `/undo` stages restoration for separate confirmation. Existing controls and an intentionally emptied slot after undo suppress suggestions. An explicit request to the adaptation planner remains independent.
 

@@ -1,0 +1,6 @@
+[app]
+name = "Developer"
+
+[[plugins]]
+id = "api-health"
+source = "../api-health"

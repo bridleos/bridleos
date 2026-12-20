@@ -1,0 +1,19 @@
+[plugin]
+id = "api-health"
+version = "0.1.0"
+description = "Check GET http://127.0.0.1:8080/health without following redirects"
+
+[runtime]
+kind = "rpc-stdio"
+entrypoint = "python3"
+args = ["-I", "main.py", "8080"]
+inject = []
+
+[capabilities]
+allow = ["command.register", "net.outbound"]
+
+[[commands]]
+name = "api.health"
+description = "Check the configured loopback API"
+input_schema = { type = "object", additionalProperties = false }
+required_capabilities = ["net.outbound"]
