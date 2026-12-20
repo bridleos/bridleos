@@ -4,6 +4,28 @@ use serde_json::json;
 use std::{fs, time::Duration};
 
 #[tokio::test]
+async fn direct_start_preserves_existing_files_and_listeners() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sock = tmp.path().join("service.sock");
+    fs::write(&sock, "keep").unwrap();
+    for live in [false, true] {
+        let _listener = live.then(|| std::os::unix::net::UnixListener::bind(&sock).unwrap());
+        let result = tokio::time::timeout(
+            Duration::from_secs(1),
+            serve(Daemon::new_in_memory().await.unwrap(), &sock),
+        )
+        .await;
+        assert!(matches!(result, Ok(Err(_))));
+        if !live {
+            assert_eq!(fs::read_to_string(&sock).unwrap(), "keep");
+            fs::remove_file(&sock).unwrap();
+        } else {
+            std::os::unix::net::UnixStream::connect(&sock).unwrap();
+        }
+    }
+}
+
+#[tokio::test]
 async fn replay_is_ordered_scoped_and_resets_on_eviction() {
     let tmp = tempfile::tempdir().unwrap();
     let daemon = Daemon::new_in_memory().await.unwrap();

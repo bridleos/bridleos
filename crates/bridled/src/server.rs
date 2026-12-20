@@ -2084,11 +2084,21 @@ pub async fn serve(daemon: Arc<Daemon>, socket_path: impl AsRef<Path>) -> std::i
     if let Some(parent) = sock.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    if sock.exists() {
-        let _ = std::fs::remove_file(sock);
+    use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+    let mut lock_name = sock.as_os_str().to_owned();
+    lock_name.push(".daemon.lock");
+    let lock = std::fs::File::options().write(true).create(true).truncate(false).open(lock_name)?;
+    lock.try_lock().map_err(std::io::Error::from)?;
+    if let Ok(meta) = sock.symlink_metadata() {
+        if !meta.file_type().is_socket() || !matches!(UnixStream::connect(sock).await, Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused) {
+            return Err(std::io::ErrorKind::AddrInUse.into());
+        }
+        std::fs::remove_file(sock)?;
     }
 
     let listener = UnixListener::bind(sock)?;
+    let bound = sock.symlink_metadata()?;
+    std::fs::set_permissions(sock, std::fs::Permissions::from_mode(0o600))?;
     info!(socket = %sock.display(), "bridled listening");
 
     let mut shutdown_rx = daemon.subscribe_shutdown();
@@ -2118,7 +2128,9 @@ pub async fn serve(daemon: Arc<Daemon>, socket_path: impl AsRef<Path>) -> std::i
     }
 
     daemon.shutdown_all().await;
-    let _ = std::fs::remove_file(sock);
+    if sock.symlink_metadata().is_ok_and(|m| m.dev() == bound.dev() && m.ino() == bound.ino()) {
+        let _ = std::fs::remove_file(sock);
+    }
     Ok(())
 }
 

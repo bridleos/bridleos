@@ -1,4 +1,6 @@
 mod init;
+mod launch;
+mod recovery;
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -14,7 +16,7 @@ use clap::{Parser, Subcommand};
 use serde_json::{Value, json};
 
 #[derive(Debug, Parser)]
-#[command(name = "bridleos", about = "Thin CLI client for the Bridle daemon")]
+#[command(name = "bridleos", about = "Attach to the current project (print session JSON in a pipeline), or run a command")]
 struct Cli {
     /// Unix socket path for bridled.
     #[arg(long, global = true)]
@@ -24,8 +26,20 @@ struct Cli {
     #[arg(long, global = true, default_value_t = false)]
     no_autostart: bool,
 
+    /// Attach and print session JSON without opening any surface.
+    #[arg(long, conflicts_with = "safe")]
+    headless: bool,
+
+    /// Select one client for this launch only (tui-chat, web, cli).
+    #[arg(long, conflicts_with_all = ["safe", "headless"])]
+    surface: Option<String>,
+
+    /// Local recovery only: list (default), disable ID, restore (use CLI), or reset defaults.
+    #[arg(long, num_args = 0..=2, value_name = "ACTION")]
+    safe: Option<Vec<String>>,
+
     #[command(subcommand)]
-    command: Commands,
+    command: Option<Commands>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -343,23 +357,71 @@ fn print_json(val: &Value) {
     );
 }
 
+fn sibling(name: &str) -> PathBuf {
+    std::env::current_exe()
+        .ok()
+        .map(|exe| exe.with_file_name(name))
+        .filter(|p| p.is_file())
+        .unwrap_or_else(|| PathBuf::from(name))
+}
+
+fn launcher_lock(socket: &Path) -> std::io::Result<std::fs::File> {
+    let mut name = socket.as_os_str().to_owned();
+    name.push(".launch.lock");
+    let lock = std::fs::File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(name)?;
+    lock.lock()?;
+    Ok(lock)
+}
+
 /// Ensure `bridled` is reachable on `socket`, spawning it detached in the background if needed.
-async fn ensure_daemon_running(socket: &Path, no_autostart: bool) -> Result<(), Box<dyn std::error::Error>> {
-    if call_daemon(socket, "daemon.status", json!({})).await.is_ok() {
+async fn ensure_daemon_running(
+    socket: &Path,
+    no_autostart: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let ready = || async {
+        tokio::time::timeout(Duration::from_secs(2), call_daemon(socket, "daemon.status", json!({}))).await.is_ok_and(|result| result.is_ok_and(|v| v["mounted_projects"].is_array()))
+    };
+    if ready().await {
         return Ok(());
     }
     if no_autostart {
         return Err(format!("bridled is not running on {}", socket.display()).into());
     }
 
-    // Prefer sibling `bridled` binary next to `bridleos`, otherwise fall back to PATH.
-    let daemon_bin = std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent().map(|p| p.join("bridled")))
-        .filter(|p| p.exists())
-        .unwrap_or_else(|| PathBuf::from("bridled"));
+    // Serialize cold starts per socket. Keep the lock file: unlinking it would let
+    // a new launcher lock a different inode while another waiter holds this one.
+    if let Some(parent) = socket.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let _lock = launcher_lock(socket)?;
+    use std::io::ErrorKind::{ConnectionRefused, NotFound};
+    match tokio::net::UnixStream::connect(socket).await {
+        Ok(_) if ready().await => return Ok(()),
+        Ok(_) => return Err("socket is occupied but bridled is not responding".into()),
+        Err(e) if matches!(e.kind(), NotFound | ConnectionRefused) => {}
+        Err(e) => return Err(e.into()),
+    }
 
-    std::process::Command::new(&daemon_bin)
+    // The daemon unlinks stale sockets before bind. Never pass it an unrelated file.
+    use std::os::unix::fs::FileTypeExt;
+    match socket.symlink_metadata() {
+        Ok(meta) if !meta.file_type().is_socket() => {
+            return Err(format!("refusing to replace non-socket {}", socket.display()).into());
+        }
+        Err(e) if e.kind() != NotFound => return Err(e.into()),
+        _ => {}
+    }
+
+    // Prefer sibling `bridled` binary next to `bridleos`, otherwise fall back to PATH.
+    let daemon_bin = sibling("bridled");
+
+    use std::os::unix::process::CommandExt;
+    let mut child = std::process::Command::new(&daemon_bin)
+        .process_group(0)
         .arg("--socket")
         .arg(socket)
         .stdin(Stdio::null())
@@ -369,12 +431,17 @@ async fn ensure_daemon_running(socket: &Path, no_autostart: bool) -> Result<(), 
         .map_err(|e| format!("failed to auto-start '{}': {e}", daemon_bin.display()))?;
 
     for _ in 0..40 {
-        if call_daemon(socket, "daemon.status", json!({})).await.is_ok() {
+        if let Some(status) = child.try_wait()? {
+            return Err(format!("bridled exited during startup: {status}").into());
+        }
+        if ready().await {
             return Ok(());
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 
+    let _ = child.kill();
+    let _ = child.wait();
     Err(format!(
         "bridled was spawned but did not respond on {} within 2s",
         socket.display()
@@ -387,7 +454,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
     let socket = cli.socket.unwrap_or_else(default_socket_path);
 
-    match cli.command {
+    if let Some(args) = cli.safe {
+        if cli.command.is_some() {
+            return Err("--safe cannot run project commands".into());
+        }
+        return recovery::safe(&args);
+    }
+    let Some(command) = cli.command else {
+        return launch::run(
+            &socket,
+            cli.no_autostart,
+            cli.headless,
+            cli.surface.as_deref(),
+        )
+        .await;
+    };
+    if cli.headless || cli.surface.is_some() {
+        return Err("launch options cannot be combined with a command".into());
+    }
+    match command {
         Commands::Up {
             path,
             app,
