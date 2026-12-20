@@ -194,6 +194,19 @@ fn draw_ui(frame: &mut Frame, app: &AppState) {
         right[1],
     );
     let (title, text) = match app.mode {
+        InputMode::Chat if app.chat.pending.is_some() => {
+            let p = app.chat.pending.as_ref().unwrap();
+            let data = &p["consent"];
+            (
+                "Send once to Anthropic Claude?",
+                format!(
+                    "Objective: {:?}\nChart: {:?}\nAlso send revision, dirty flag and preview status.\n/send {} or /deny",
+                    data["objective"].as_str().unwrap_or_default(),
+                    data["selection"].as_str().unwrap_or_default(),
+                    p["run_id"].as_str().unwrap_or_default()
+                ),
+            )
+        }
         InputMode::Chat => (
             "Chat",
             app.chat
@@ -588,6 +601,44 @@ async fn run_loop(
 mod tests {
     use super::*;
     use ratatui::backend::TestBackend;
+
+    #[tokio::test]
+    async fn keep_disclosure_on_failed_approval() {
+        let mut app = AppState::new("songs".into());
+        app.chat.pending = Some(serde_json::json!({"run_id":"run-123"}));
+        for command in ["/send wrong", "/send run-123"] {
+            app.chat.draft = command.into();
+            app.send(std::path::Path::new("")).await;
+            assert!(app.chat.pending.is_some());
+        }
+    }
+
+    #[test]
+    fn disclosure_prompt_names_data_and_run() {
+        let mut app = AppState::new("songs".into());
+        app.chat.pending = Some(
+            serde_json::json!({"run_id":"run-123","consent":{"selection":"Dawn.txt","objective":"Show this chart in dark mode"}}),
+        );
+        let mut terminal = Terminal::new(TestBackend::new(100, 28)).unwrap();
+        terminal.draw(|f| draw_ui(f, &app)).unwrap();
+        let screen: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        for expected in [
+            "Anthropic Claude",
+            "Dawn.txt",
+            "dark mode",
+            "preview status",
+            "/send run-123",
+            "/deny",
+        ] {
+            assert!(screen.contains(expected), "{expected}");
+        }
+    }
 
     #[test]
     fn progress_moves_without_moving_the_transcript_or_losing_draft() {

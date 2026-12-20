@@ -23,6 +23,7 @@ use tokio::sync::{RwLock, watch};
 use tracing::{error, info, warn};
 
 mod bridge;
+mod claude;
 mod session;
 mod view;
 
@@ -780,13 +781,27 @@ impl Daemon {
             )
         };
 
-        if agent_cfg.runner_cmd.is_empty() {
+        let external = match params.get("provider") {
+            None => false,
+            Some(id) if id == claude::ID => true,
+            _ => return Err((-32602, "unsupported provider".into())),
+        };
+        let selected = plugins.list_services().await.into_iter()
+            .any(|s| s.service == "agent.runner" && s.plugin_id == claude::ID);
+        if selected != external {
+            return Err((-32000, "Claude Code requires explicit selection and an active agent-claude-code provider".into()));
+        }
+        if external && (objective.trim().is_empty() || objective.len() > 2048 || objective.contains('@') ||
+            grant.as_ref().is_none_or(|g| g.tools() != claude::TOOLS)) {
+            return Err((-32602, "Claude requires a short objective without @ references and exactly context.current, song.preview".into()));
+        }
+        if !external && agent_cfg.runner_cmd.is_empty() {
             return Err((
                 -32000,
                 "cannot start agent run: bridle.toml [agent].runner_cmd is not configured".into(),
             ));
         }
-        if agent_cfg.verify_cmd.is_empty() {
+        if !external && agent_cfg.verify_cmd.is_empty() {
             return Err((
                 -32000,
                 "cannot start agent run: bridle.toml [agent].verify_cmd is required for host verification"
@@ -811,7 +826,7 @@ impl Daemon {
 
         // 2. Fail-closed: verify active providers AND live bwrap/budget health probes via service dispatch.
         let services = plugins.list_services().await;
-        for req_svc in ["exec.sandbox", "policy.budget", "agent.runner"] {
+        for req_svc in [if external {"mcp.server"} else {"exec.sandbox"}, "policy.budget", "agent.runner"] {
             if !services.iter().any(|s| s.service == req_svc) {
                 return Err((
                     -32000,
@@ -819,12 +834,14 @@ impl Daemon {
                 ));
             }
         }
-        let sb_health = plugins
-            .call_service_command("exec.sandbox", "sandbox.health", json!({}))
-            .await
-            .map_err(|e| (-32000, format!("sandbox.health failed: {e}")))?;
-        if sb_health.get("ok") != Some(&json!(true)) {
-            return Err((-32000, format!("sandbox unhealthy (fail-closed): {sb_health}")));
+        if !external {
+            let sb_health = plugins
+                .call_service_command("exec.sandbox", "sandbox.health", json!({}))
+                .await
+                .map_err(|e| (-32000, format!("sandbox.health failed: {e}")))?;
+            if sb_health.get("ok") != Some(&json!(true)) {
+                return Err((-32000, format!("sandbox unhealthy (fail-closed): {sb_health}")));
+            }
         }
         let bg_health = plugins
             .call_service_command("policy.budget", "budget.health", json!({}))
@@ -843,7 +860,7 @@ impl Daemon {
         let project_path_str = path.display().to_string();
 
         // 3. If policy (or caller) requires explicit approval before launch, hold in `blocked`.
-        if agent_cfg.require_approval || caller_require_approval {
+        if external || agent_cfg.require_approval || caller_require_approval {
             store
                 .create_agent_run(
                     &run_id,
@@ -856,7 +873,8 @@ impl Daemon {
                 .await
                 .map_err(|e| (-32000, e.to_string()))?;
             if let Err(error) = store.append_run_event(&run_id, "run.blocked", &json!({
-                "reason": "explicit approval required before launching confined run",
+                "reason": if external { "Anthropic Claude: disclose objective, selection metadata and preview status?" } else { "explicit approval required before launching confined run" },
+                "provider":params["provider"],
                 "target":target, "session":session
             })).await {
                 let _ = store.transition_agent_run_status(&run_id, "blocked", "failed").await;
@@ -1387,6 +1405,9 @@ impl Daemon {
             .map_err(|e| (-32000, e.to_string()))?
             .ok_or_else(|| (-32004, format!("run not found: {run_id}")))?;
 
+        if run.status != "blocked" || run.error.is_some() {
+            return Err((-32000,"run is not awaiting approval".into()));
+        }
         // Never recreate a grant from the current selection. Legacy approval
         // records without a target authorize only a normal confined command.
         let history = store.list_run_events(run_id, 0, 100).await
@@ -1419,6 +1440,21 @@ impl Daemon {
                 }
             }
         };
+        let external = event.payload["provider"] == claude::ID;
+        if external != plugins.list_services().await.iter().any(|s| s.service == "agent.runner" && s.plugin_id == claude::ID) {
+            return Err((-32000, "provider changed; start a new request".into()));
+        }
+        if external {
+            let selection = grant.as_ref().ok_or_else(|| (-32000,"missing grant".to_string()))?.selection();
+            if history.iter().any(|e| e.kind == "run.approved") || params["consent"] != json!({
+                "destination":"Anthropic Claude", "data":["objective","selection metadata","preview status"],
+                "objective":run.objective,"selection":selection
+            }) {
+                return Err((-32000,"new run and explicit Anthropic disclosure consent required".into()));
+            }
+        } else if params.get("consent").is_some() {
+            return Err((-32602,"not a provider disclosure request".into()));
+        }
         // Atomic CAS `blocked -> queued` so concurrent double-clicks or
         // approve-vs-deny races can never launch two runs.
         let claimed = store
@@ -1432,6 +1468,14 @@ impl Daemon {
             ));
         }
 
+        if external {
+            let result = claude::launch(run_id, run.objective, grant.unwrap(), agent_cfg, project_ctx,
+                store.clone(), plugins, active_runs, path).await;
+            if result.is_err() {
+                let _ = store.transition_agent_run_status(run_id, "queued", "failed").await;
+            }
+            return result;
+        }
         let _ = store
             .append_run_event(run_id, "run.approved", &json!({ "actor": "user" }))
             .await;

@@ -20,7 +20,7 @@ async function test() {
     assert.equal(await background(), 'rgb(250, 250, 248)');
     if (process.argv[2] === 'bridge') {
       console.log('ready');
-      await page.waitForFunction(() => document.querySelector('iframe').srcdoc.includes('#121216'));
+      await page.waitForFunction(() => document.querySelector('iframe').srcdoc.includes('#121216'), null, {timeout:95000});
       await preview.getByText('Unsaved').waitFor();
       assert.equal(await background(), 'rgb(18, 18, 22)');
       assert.equal(await editor.inputValue(), '[Em]Unsaved');

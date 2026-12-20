@@ -25,6 +25,14 @@ pub(super) struct Grant {
 }
 
 impl Grant {
+    pub(super) fn selection(&self) -> &Value {
+        &self.context["selection"]
+    }
+
+    pub(super) fn lifetime(&self) -> Duration {
+        self.ttl
+    }
+
     pub(super) fn tools(&self) -> &[String] {
         &self.tools
     }
@@ -75,7 +83,7 @@ impl Grant {
         })
     }
 
-    async fn current(&self) -> bool {
+    pub(super) async fn current(&self) -> bool {
         self.api.read().await.is_some() && self.editor.read().await.current == self.context
     }
 
@@ -120,10 +128,11 @@ impl Grant {
 
     /// No raw daemon dispatch. Validate against discovery AND the closed host
     /// allowlist. Record only operation names and revisions, never buffers.
-    async fn serve(
+    pub(super) async fn serve(
         &self,
         listener: UnixListener,
         nonce: &str,
+        mut proof: Option<&mut PreviewProof>,
         mut session: McpSession,
         lease: Lease,
         plugins: &PluginManager,
@@ -151,7 +160,8 @@ impl Grant {
             let operation = request["params"]["name"]
                 .as_str()
                 .filter(|name| TOOLS.contains(name))
-                .unwrap_or("unlisted");
+                .unwrap_or("unlisted")
+                .to_owned();
             let mut event = json!({"tool":operation,"revision":self.context["revision"]});
             if call
                 && store
@@ -162,8 +172,27 @@ impl Grant {
                 break;
             }
             let mut invoked = false;
+            let mut theme = Value::Null;
             let reply = session
                 .reply(request, async |name, args| {
+                    if let Some(p) = proof.as_ref() {
+                        if name == "context.current" && !p.inspected && self.current().await && lease.live() {
+                            invoked = true;
+                            return Ok(json!({"selection":self.selection(), "dirty":self.context["dirty"], "revision":self.context["revision"]}));
+                        }
+                        if name != view::PREVIEW || !p.inspected || !p.theme.is_null() || !lease.live() {
+                            return Err("inspect once before one preview");
+                        }
+                        let requested = args["theme"].clone();
+                        if !matches!(requested.as_str(), Some("dark" | "light")) {
+                            return Err("invalid theme");
+                        }
+                        invoked = true;
+                        let result = self.invoke(name, args, plugins, &lease).await?;
+                        // Only the editor's acknowledgement can produce proof.
+                        theme = requested;
+                        return Ok(result);
+                    }
                     invoked = true;
                     self.invoke(name, args, plugins, &lease).await
                 })
@@ -174,7 +203,15 @@ impl Grant {
                 } else {
                     "run.callback.denied"
                 };
-                event["ok"] = json!(reply.as_ref().is_some_and(|r| r.get("result").is_some()));
+                event["ok"] = json!(
+                    invoked
+                        && reply.as_ref().is_some_and(
+                            |r| r.get("result").is_some() && r["result"]["isError"] != true
+                        )
+                );
+                if !theme.is_null() {
+                    event["theme"] = theme.clone();
+                }
                 if store
                     .append_run_event(&lease.run, kind, &event)
                     .await
@@ -185,6 +222,16 @@ impl Grant {
             }
             if !lease.live() {
                 break;
+            }
+            if event["ok"] == true
+                && let Some(p) = proof.as_deref_mut()
+            {
+                if operation == "context.current" {
+                    p.inspected = true;
+                }
+                if operation == view::PREVIEW {
+                    p.theme = theme;
+                }
             }
             if let Some(reply) = reply {
                 tx.write_all(format!("{reply}\n").as_bytes()).await?;
@@ -232,7 +279,7 @@ impl Grant {
             cancel: cancel.clone(),
             deadline,
         };
-        let serving = self.serve(listener, &nonce, session, lease, plugins, store);
+        let serving = self.serve(listener, &nonce, None, session, lease, plugins, store);
         let running = plugins.call_service_command("exec.sandbox", "sandbox.exec", exec);
         tokio::pin!(running);
         // A closed transport must not bypass execution status or cleanup.
@@ -247,11 +294,17 @@ impl Grant {
     }
 }
 
+#[derive(Default)]
+pub(super) struct PreviewProof {
+    inspected: bool,
+    pub(super) theme: Value,
+}
+
 #[derive(Clone)]
 pub(super) struct Lease {
-    run: String,
-    cancel: watch::Receiver<bool>,
-    deadline: Instant,
+    pub(super) run: String,
+    pub(super) cancel: watch::Receiver<bool>,
+    pub(super) deadline: Instant,
 }
 impl Lease {
     pub(super) fn live(&self) -> bool {

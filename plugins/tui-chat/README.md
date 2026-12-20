@@ -1,6 +1,8 @@
 # tui-chat
 
-`bridleos --surface tui-chat` opens the terminal client. Enter sends a single-line message. Replies are deterministic offline echoes, not agent actions. Turns use the daemon's bounded session event history, not permanent storage. Ctrl-C detaches. Esc opens the inspector; `i` returns to chat.
+`bridleos --surface tui-chat` opens the terminal client. Ordinary messages get deterministic offline echoes. Turns use the daemon's bounded session event history, not permanent storage. Ctrl-C detaches. Esc opens the inspector; `i` returns to chat.
+
+With [Claude Code](../agent-claude-code/README.md) explicitly installed and approved, `/claude Show this chart in dark mode` requests a one-time Songbook preview. Review the disclosure prompt and type `/send RUN-ID` or `/deny`. This is a recorded agent run, not an offline chat turn.
 
 Ctrl-P shows the palette. Type `cancel` to cancel the displayed target, `cancel RUN_ID` to select a run, or a catalog command followed by optional JSON. Use `layout inspect`, `layout preview sidebar` (or `bottom`), then `layout apply` or `layout discard`. `layout undo` restores the last saved position. The personal settings file is `$XDG_CONFIG_HOME/bridle/tui-chat.json` (default `~/.config/bridle/tui-chat.json`). Use `layout reload` to pick up another client's changes without losing your draft. If the file is malformed, move it aside before reloading.
 

@@ -8,6 +8,7 @@ pub struct Chat {
     pub session: String,
     pub turns: VecDeque<String>,
     pub draft: String,
+    pub pending: Option<Value>,
     pub runs: Vec<(String, String)>,
     pub target: Option<String>,
     pub commands: Vec<String>,
@@ -15,8 +16,58 @@ pub struct Chat {
 }
 
 impl AppState {
+    async fn claude(&mut self, socket: &Path) -> bridle_rpc::Result<()> {
+        if let Some(request) = self.chat.pending.as_ref() {
+            let id = request["run_id"].as_str().unwrap_or_default();
+            let decision = if self.chat.draft == format!("/send {id}") {
+                "agent.approve"
+            } else if self.chat.draft == "/deny" {
+                "agent.deny"
+            } else {
+                self.status_line = "Confirm this run or type /deny".into();
+                return Ok(());
+            };
+            let params = if decision == "agent.deny" {
+                json!({"path":self.project_path, "run_id":id})
+            } else {
+                request.clone()
+            };
+            let result = call_daemon(socket, decision, params).await?;
+            self.chat.pending = None;
+            self.chat.draft.clear();
+            self.status_line =
+                format!("Claude: {}", result["status"].as_str().unwrap_or("unknown"));
+            return Ok(());
+        }
+        let objective = self.chat.draft.strip_prefix("/claude ").unwrap_or_default();
+        let c = call_daemon(socket, "context.current", json!({"path":self.project_path})).await?;
+        if c.is_null() {
+            self.status_line = "Select a Songbook chart first".into();
+            return Ok(());
+        }
+        let r = call_daemon(socket, "agent.start",json!({"path":self.project_path,"objective":objective,
+            "provider":"agent-claude-code","bridge":{"client":c["client"],"revision":c["revision"],"tools":["context.current","song.preview"]}})).await?;
+        if r["status"] != "blocked" || !r["run_id"].is_string() {
+            self.status_line = "Expected a pending Claude disclosure request".into();
+            return Ok(());
+        }
+        self.chat.pending = Some(
+            json!({"path":self.project_path,"run_id":r["run_id"],"consent":{
+            "destination":"Anthropic Claude","data":["objective","selection metadata","preview status"],
+            "objective":objective,"selection":c["selection"]}}),
+        );
+        self.chat.draft.clear();
+        Ok(())
+    }
+
     pub async fn send(&mut self, socket: &Path) {
         if self.chat.draft.trim().is_empty() {
+            return;
+        }
+        if self.chat.pending.is_some() || self.chat.draft.starts_with("/claude ") {
+            if let Err(e) = self.claude(socket).await {
+                self.status_line = e.to_string();
+            }
             return;
         }
         let params = json!({"topic":"tui-chat.turn", "payload":{
@@ -58,6 +109,18 @@ impl AppState {
             }
         }
         let list = call_daemon(socket, "agent.list", json!({"path":self.project_path})).await?;
+        if let Some(pending) = &self.chat.pending
+            && list["runs"].as_array().is_some_and(|runs| {
+                !runs
+                    .iter()
+                    .any(|r| r["run_id"] == pending["run_id"] && r["status"] == "blocked")
+            })
+        {
+            if self.chat.draft == "/deny" || self.chat.draft.starts_with("/send ") {
+                self.chat.draft.clear();
+            }
+            self.chat.pending = None;
+        }
         self.chat.runs = list["runs"]
             .as_array()
             .into_iter()

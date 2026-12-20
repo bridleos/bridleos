@@ -24,6 +24,11 @@ impl Songbook {
     }
 
     pub async fn fixture(with_runner: bool) -> Self {
+        Self::with_provider(with_runner, "runner-cli").await
+    }
+
+    pub async fn with_provider(with_runner: bool, provider: &str) -> Self {
+        let seconds = if provider == "runner-cli" { 10 } else { 90 };
         let tmp = tempfile::tempdir().unwrap();
         let socket = tmp.path().join("daemon.sock");
         let daemon = Daemon::new_in_memory().await.unwrap();
@@ -88,7 +93,7 @@ source = "{0}/songbook-web"
                     r#"[agent]
 runner_cmd=["python3","-I","agent.py"]
 verify_cmd=["python3","-I","-c","assert open('charts/Dawn.txt').read() == '[C]Morning'"]
-max_runtime_seconds=10
+max_runtime_seconds={seconds}
 [[plugins]]
 id="sandbox-worktree"
 role="host"
@@ -98,8 +103,8 @@ id="budget-default"
 role="host"
 source="{0}/budget-default"
 [[plugins]]
-id="runner-cli"
-source="{0}/runner-cli"
+id="{provider}"
+source="{0}/{provider}"
 [[plugins]]
 id="mcp-server"
 source="{0}/mcp-server"
@@ -171,7 +176,7 @@ source="{0}/skills-music""#,
                     "budget-default",
                     json!(["process.spawn", "service.provide.host"]),
                 ),
-                ("runner-cli", json!(["process.spawn"])),
+                (provider, json!(["process.spawn"])),
                 ("mcp-server", json!(["process.spawn"])),
                 ("skills-music", json!(["process.spawn"])),
             ] {

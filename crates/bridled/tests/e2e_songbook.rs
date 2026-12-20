@@ -31,7 +31,7 @@ impl Songbook {
     }
 
     async fn finish(&self, run: &Value, expected: &str) -> Value {
-        for _ in 0..300 {
+        for _ in 0..2000 {
             let r = call_daemon(&self.socket, "agent.result", run.clone())
                 .await
                 .unwrap();
@@ -53,8 +53,140 @@ impl Songbook {
 #[tokio::test]
 #[ignore = "requires Node, Playwright, Chromium and bwrap"]
 async fn browser_scoped_preview() {
+    preview(false).await;
+}
+
+#[tokio::test]
+#[ignore = "also requires BRIDLE_LIVE_CLAUDE=synthetic-songbook"]
+async fn live_claude() {
+    if std::env::var("BRIDLE_LIVE_CLAUDE").as_deref() != Ok("synthetic-songbook") {
+        eprintln!("skipping live provider: no explicit consent");
+        return;
+    }
+    preview(true).await;
+}
+
+const GOAL: &str = "Show this chart in dark mode";
+async fn request(s: &Songbook) -> Value {
+    let c = call_daemon(&s.socket, "context.current", json!({"path":s.project}))
+        .await
+        .unwrap();
+    let r = call_daemon(&s.socket,"agent.start",json!({"path":s.project,"provider":"agent-claude-code","objective":GOAL,
+        "bridge":{"client":c["client"],"revision":c["revision"],"tools":["context.current","song.preview"]}})).await.unwrap();
+    assert_eq!(r["status"], "blocked");
+    json!({"path":s.project,"run_id":r["run_id"]})
+}
+
+#[tokio::test]
+async fn claude_requires_separate_disclosure_consent() {
+    // Run the complete negative path in another process. Never change HOME
+    // beneath concurrent tests or use real credentials for a rejection test.
+    if std::env::var_os("BRIDLE_EMPTY_TEST_HOME").is_none() {
+        let home = tempfile::tempdir().unwrap();
+        assert!(
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .env("HOME", home.path())
+                .env("BRIDLE_EMPTY_TEST_HOME", home.path())
+                .args([
+                    "--exact",
+                    "claude_requires_separate_disclosure_consent",
+                    "--nocapture"
+                ])
+                .status()
+                .unwrap()
+                .success()
+        );
+        return;
+    }
+    assert_eq!(
+        std::env::var_os("HOME"),
+        std::env::var_os("BRIDLE_EMPTY_TEST_HOME")
+    );
+    assert!(
+        !std::path::PathBuf::from(std::env::var_os("HOME").unwrap())
+            .join(".claude")
+            .exists()
+    );
+    let s = Songbook::with_provider(true, "agent-claude-code").await;
+    assert_eq!(web(&s, "songbook.open", json!({})).await.0, 200);
+    assert_eq!(
+        web(
+            &s,
+            "context.publish",
+            json!({"client":"owner","revision":0,"selection":"Dawn.txt","dirty":true})
+        )
+        .await
+        .0,
+        200
+    );
+    let run = request(&s).await;
+    assert!(
+        call_daemon(&s.socket, "agent.approve", run.clone())
+            .await
+            .is_err()
+    );
+    let mut wrong = run.clone();
+    wrong["consent"] = json!({"destination":"Anthropic Claude","data":["objective","selection metadata","preview status"],"objective":GOAL,"selection":"Dusk.txt"});
+    assert!(
+        call_daemon(&s.socket, "agent.approve", wrong)
+            .await
+            .is_err()
+    );
+    call_daemon(&s.socket, "agent.deny", run.clone())
+        .await
+        .unwrap();
+    s.finish(&run, "cancelled").await;
+    let missing = request(&s).await;
+    let mut consent = missing.clone();
+    consent["consent"] = json!({"destination":"Anthropic Claude","data":["objective","selection metadata","preview status"],"objective":GOAL,"selection":"Dawn.txt"});
+    call_daemon(&s.socket, "agent.approve", consent.clone())
+        .await
+        .unwrap();
+    let blocked = s.finish(&missing, "provider_blocked").await;
+    assert!(
+        blocked["error"]
+            .as_str()
+            .unwrap()
+            .contains("subscription unavailable")
+    );
+    assert!(
+        call_daemon(&s.socket, "agent.approve", consent)
+            .await
+            .is_err()
+    );
+    assert!(call_daemon(&s.socket, "agent.deny", missing).await.is_err());
+    let stale = request(&s).await;
+    assert_eq!(
+        web(
+            &s,
+            "context.publish",
+            json!({"client":"owner","revision":1,"selection":"Dusk.txt","dirty":false})
+        )
+        .await
+        .0,
+        200
+    );
+    let mut approval = stale.clone();
+    approval["consent"] = json!({"destination":"Anthropic Claude","data":["objective","selection metadata","preview status"],"objective":GOAL,"selection":"Dawn.txt"});
+    assert!(
+        call_daemon(&s.socket, "agent.approve", approval)
+            .await
+            .is_err()
+    );
+    s.finish(&stale, "cancelled").await;
+}
+
+async fn preview(live: bool) {
     use tokio::io::{AsyncBufReadExt, BufReader};
-    let s = Songbook::fixture(true).await;
+    let s = Songbook::with_provider(
+        true,
+        if live {
+            "agent-claude-code"
+        } else {
+            "runner-cli"
+        },
+    )
+    .await;
     let mut child = tokio::process::Command::new("node")
         .args(["tests/support/songbook.cjs", "bridge"])
         .env("SONGBOOK_URL", s.api["url"].as_str().unwrap())
@@ -64,10 +196,25 @@ async fn browser_scoped_preview() {
         .unwrap();
     let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
     assert_eq!(lines.next_line().await.unwrap().as_deref(), Some("ready"));
-    let run = s.start_preview("Show this chart in dark mode").await;
+    let run = if live {
+        let run = request(&s).await;
+        let mut approval = run.clone();
+        approval["consent"] = json!({"destination":"Anthropic Claude","data":["objective","selection metadata","preview status"],"objective":GOAL,"selection":"Dawn.txt"});
+        call_daemon(&s.socket, "agent.approve", approval)
+            .await
+            .unwrap();
+        run
+    } else {
+        s.start_preview(GOAL).await
+    };
     let result = s.finish(&run, "completed").await;
     assert_eq!(result["summary"], "preview acknowledged");
-    assert_eq!(result["verification"][0]["exit_code"], 0);
+    if live {
+        assert_eq!(result["verification"][0]["editor_ack"], true);
+        assert_eq!(result["verification"][0]["theme"], "dark");
+    } else {
+        assert_eq!(result["verification"][0]["exit_code"], 0);
+    }
     assert_eq!(result["changed_files"], json!([]));
     let history = call_daemon(&s.socket, "agent.events", run.clone())
         .await
@@ -81,6 +228,17 @@ async fn browser_scoped_preview() {
                 && e["payload"]["tool"] == "song.preview"
                 && e["payload"]["ok"] == true)
     );
+    if live {
+        let tools: Vec<_> = history["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["kind"] == "run.callback" && e["payload"]["ok"] == true)
+            .map(|e| e["payload"]["tool"].clone())
+            .collect();
+        assert_eq!(tools, ["context.current", "song.preview"]);
+        eprintln!("{history}");
+    }
     assert!(child.wait().await.unwrap().success());
     assert_eq!(
         std::fs::read_to_string(s.project.join("charts/Dawn.txt")).unwrap(),

@@ -1,0 +1,18 @@
+[plugin]
+id = "agent-claude-code"
+version = "0.1.0"
+description = "Plan one subscription-backed Songbook preview"
+
+[runtime]
+kind = "rpc-stdio"
+entrypoint = "python3"
+args = ["-I", "main.py"]
+provide = ["agent.runner"]
+
+[capabilities]
+allow = ["command.register", "process.spawn"]
+
+[[commands]]
+name = "runner.plan"
+description = "Select the host's fixed Claude Code adapter, never project argv"
+input_schema = { type = "object", required = ["run_id", "objective", "tools"] }
