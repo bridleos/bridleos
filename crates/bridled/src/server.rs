@@ -22,6 +22,8 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{RwLock, watch};
 use tracing::{error, info, warn};
 
+mod session;
+
 const MAX_BUFFERED_EVENTS: usize = 1000;
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -48,6 +50,7 @@ impl EventLog {
     }
 
     async fn push(&self, ev: Event) -> SequencedEvent {
+        let mut guard = self.events.write().await;
         let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
         let project_path = ev
             .payload
@@ -61,7 +64,6 @@ impl EventLog {
             project_path,
             payload: ev.payload,
         };
-        let mut guard = self.events.write().await;
         if guard.len() >= MAX_BUFFERED_EVENTS {
             guard.pop_front();
         }
@@ -101,12 +103,14 @@ struct ActiveRunHandle {
 }
 
 struct MountedProject {
+    session_id: String,
+    initial_cursor: u64,
     name: String,
     manifest: ProjectManifest,
     project_ctx: Context,
     store: Arc<ProjectStore>,
     plugins: Arc<PluginManager>,
-    supervisor: ProcessSupervisor,
+    supervisor: Arc<ProcessSupervisor>,
     api_surface: RwLock<Option<SurfaceHandle>>,
     active_runs: Arc<RwLock<HashMap<String, ActiveRunHandle>>>,
 }
@@ -120,6 +124,7 @@ pub struct Daemon {
     needle: NeedlePredictor,
     started_at: Instant,
     projects: RwLock<HashMap<PathBuf, MountedProject>>,
+    lifecycle: session::Lifecycle,
     event_log: Arc<EventLog>,
     socket_path: RwLock<Option<PathBuf>>,
     shutdown_tx: watch::Sender<bool>,
@@ -150,6 +155,7 @@ impl Daemon {
             global_store,
             embedder: LocalHashEmbedder,
             router: ModelRouter::new(Arc::new(HybridClassifier::from_env())),
+            lifecycle: session::Lifecycle::default(),
             needle: NeedlePredictor::default(),
             started_at: Instant::now(),
             projects: RwLock::new(HashMap::new()),
@@ -174,6 +180,7 @@ impl Daemon {
             global_store,
             embedder: LocalHashEmbedder,
             router: ModelRouter::new(Arc::new(HybridClassifier::offline_only())),
+            lifecycle: session::Lifecycle::default(),
             needle: NeedlePredictor::default(),
             started_at: Instant::now(),
             projects: RwLock::new(HashMap::new()),
@@ -188,6 +195,7 @@ impl Daemon {
     }
 
     pub async fn shutdown_all(&self) {
+        *self.lifecycle.closed.write().await = true;
         let projects: Vec<MountedProject> = {
             let mut guard = self.projects.write().await;
             guard.drain().map(|(_, v)| v).collect()
@@ -229,8 +237,19 @@ impl Daemon {
                 let _ = self.shutdown_tx.send(true);
                 Ok(json!({ "shutting_down": true }))
             }
-            "project.mount" => self.handle_mount(params).await,
-            "project.unmount" => self.handle_unmount(params).await,
+            "project.attach" | "project.mount" | "project.unmount" => {
+                let closed = self.lifecycle.closed.read().await;
+                if *closed {
+                    return Err((-32000, "daemon shutting down".into()));
+                }
+                let path = canonical_project_path(&params)?;
+                let _guard = self.lifecycle.lock(&path).await;
+                match method {
+                    "project.attach" => self.attach(path, params).await,
+                    "project.mount" => self.handle_mount(path).await,
+                    _ => self.handle_unmount(path).await,
+                }
+            }
             "plugin.list" => self.handle_plugin_list(params).await,
             "plugin.reload" => self.handle_plugin_reload(params).await,
             "plugin.approve" => self.handle_plugin_approve(params).await,
@@ -294,19 +313,14 @@ impl Daemon {
         }))
     }
 
-    async fn handle_mount(&self, params: Value) -> Result<Value, (i64, String)> {
-        let path = canonical_project_path(&params)?;
+    async fn handle_mount(&self, path: PathBuf) -> Result<Value, (i64, String)> {
         let (manifest, manifest_path) = ProjectManifest::load_from_dir(&path)
             .map_err(|e| (-32000, format!("failed to load project manifest: {e}")))?;
         let project_name = manifest.display_name().to_string();
 
         // Unmount previous instance if already mounted at this path.
-        if let Some(prev) = self.projects.write().await.remove(&path) {
-            if let Some(surf) = prev.api_surface.write().await.take() {
-                surf.shutdown();
-            }
-            prev.plugins.dispose_all().await;
-            prev.project_ctx.dispose().await;
+        if self.projects.read().await.contains_key(&path) {
+            self.handle_unmount(path.clone()).await?;
         }
 
         let bridle_dir = path.join(".bridle");
@@ -334,7 +348,7 @@ impl Daemon {
             self.global_store.clone(),
             path.display().to_string(),
         ));
-        let supervisor = ProcessSupervisor::new(project_ctx.clone());
+        let supervisor = Arc::new(ProcessSupervisor::new(project_ctx.clone()));
 
         let lockfile_path = path.join(bridle_plugin::LOCKFILE_NAME);
         let lockfile = if lockfile_path.is_file() {
@@ -459,6 +473,8 @@ impl Daemon {
         self.projects.write().await.insert(
             path.clone(),
             MountedProject {
+                session_id: session::new_id(),
+                initial_cursor: self.event_log.next_seq.load(Ordering::Relaxed) - 1,
                 name: project_name.clone(),
                 manifest,
                 project_ctx,
@@ -479,8 +495,7 @@ impl Daemon {
         }))
     }
 
-    async fn handle_unmount(&self, params: Value) -> Result<Value, (i64, String)> {
-        let path = canonical_project_path(&params)?;
+    async fn handle_unmount(&self, path: PathBuf) -> Result<Value, (i64, String)> {
         let removed = self.projects.write().await.remove(&path);
         match removed {
             Some(proj) => {
@@ -1589,7 +1604,11 @@ impl Daemon {
                 ));
             }
         }
-        let payload = params.get("payload").cloned().unwrap_or_else(|| json!({}));
+        let mut payload = params.get("payload").cloned().unwrap_or_else(|| json!({}));
+        if let Some(raw) = payload["project_path"].as_str() {
+            let path = std::fs::canonicalize(raw).map_err(|e| (-32602, e.to_string()))?;
+            payload["project_path"] = json!(path);
+        }
         let ev = Event::new(topic, "rpc", payload);
         self.root_ctx.emit(ev);
         Ok(json!({ "emitted": true }))
