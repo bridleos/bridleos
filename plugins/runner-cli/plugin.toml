@@ -1,27 +1,19 @@
 [plugin]
 id = "runner-cli"
-version = "0.1.0"
-description = "Wrapped local CLI agent runner plugin with process-group cancellation and isolated environment."
+version = "0.2.0"
+description = "Offline CLI planner for host-confined execution."
 
 [runtime]
 kind = "rpc-stdio"
 entrypoint = "python3"
-args = ["main.py"]
-inject = ["exec.sandbox", "policy.budget"]
+args = ["-I", "main.py"]
+
 provide = ["agent.runner"]
 
 [capabilities]
-allow = [
-  "command.register",
-  "process.spawn",
-]
+allow = ["command.register", "process.spawn"]
 
 [[commands]]
-name = "runner.run"
-description = "Execute a local CLI agent runner against a disposable workspace"
-input_schema = { type = "object", required = ["run_id", "workspace", "objective", "runner_cmd"], properties = { run_id = { type = "string", minLength = 1 }, workspace = { type = "string", minLength = 1 }, objective = { type = "string", minLength = 1 }, runner_cmd = { type = "array", minItems = 1, items = { type = "string" } }, timeout_secs = { type = "integer", minimum = 1, maximum = 3600 }, max_output_bytes = { type = "integer", minimum = 256, maximum = 1048576 } } }
-
-[[commands]]
-name = "runner.cancel"
-description = "Terminate an active runner process group immediately"
-input_schema = { type = "object", required = ["run_id"], properties = { run_id = { type = "string", minLength = 1 } } }
+name = "runner.plan"
+description = "Describe the configured command without executing it"
+input_schema = { type = "object", required = ["run_id", "objective", "runner_cmd"], properties = { run_id = { type = "string", minLength = 1 }, objective = { type = "string", minLength = 1 }, runner_cmd = { type = "array", minItems = 1, items = { type = "string" } } } }

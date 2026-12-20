@@ -34,7 +34,11 @@ async fn poll_until_terminal(daemon: &Daemon, cwd_str: &str, run_id: &str) -> Va
 
 fn setup_git_fixture(repo: &std::path::Path) {
     std::fs::create_dir_all(repo).unwrap();
-    std::fs::write(repo.join("math_util.py"), "def add(a, b):\n    return a - b\n").unwrap();
+    std::fs::write(
+        repo.join("math_util.py"),
+        "def add(a, b):\n    return a - b\n",
+    )
+    .unwrap();
     std::fs::write(
         repo.join("test_math.py"),
         r#"import unittest
@@ -79,10 +83,14 @@ if __name__ == "__main__":
     );
 }
 
-async fn mount_and_approve_all(daemon: &Daemon, repo: &std::path::Path) -> String {
+async fn mount_and_approve_all(daemon: &Daemon, repo: &std::path::Path, runner: &str) -> String {
     let repo_str = std::fs::canonicalize(repo).unwrap().display().to_string();
     let _ = daemon
-        .handle_request(RpcRequest::new(1, "project.mount", json!({ "path": repo_str })))
+        .handle_request(RpcRequest::new(
+            1,
+            "project.mount",
+            json!({ "path": repo_str }),
+        ))
         .await
         .result
         .unwrap();
@@ -96,7 +104,7 @@ async fn mount_and_approve_all(daemon: &Daemon, repo: &std::path::Path) -> Strin
             "budget-default",
             json!(["process.spawn", "service.provide.host"]),
         ),
-        ("runner-cli", json!(["process.spawn"])),
+        (runner, json!(["process.spawn"])),
     ] {
         let res = daemon
             .handle_request(RpcRequest::new(
@@ -110,6 +118,102 @@ async fn mount_and_approve_all(daemon: &Daemon, repo: &std::path::Path) -> Strin
         assert_eq!(res["status"], "active", "failed to activate {id}: {res}");
     }
     repo_str
+}
+
+#[tokio::test]
+async fn selected_service_plans_the_confined_command() {
+    use std::fs;
+    let tmp = tempdir().unwrap();
+    let repo = tmp.path().join("project");
+    setup_git_fixture(&repo);
+    let adapter = tmp.path().join("alternate");
+    fs::create_dir(&adapter).unwrap();
+    fs::write(
+        adapter.join("plugin.toml"),
+        r#"[plugin]
+id="alternate"
+version="0.1.0"
+[runtime]
+kind="rpc-stdio"
+entrypoint="python3"
+args=["main.py"]
+provide=["agent.runner"]
+[capabilities]
+allow=["command.register","process.spawn"]
+[[commands]]
+name="runner.plan"
+description="Alternate planner"
+"#,
+    )
+    .unwrap();
+    fs::write(
+        adapter.join("main.py"),
+        r#"import json,sys,os
+for line in sys.stdin:
+    r=json.loads(line)
+    result='pong' if r['method']=='plugin.ping' else {}
+    if r['method']=='command.run':
+        assert 'BRIDLE_SOCKET' not in os.environ
+        assert 'XDG_RUNTIME_DIR' not in os.environ
+        a=r['params']['args']
+        result={'argv':['/bin/echo','alternate',a['objective']], 'resume':False}
+    print(json.dumps({'jsonrpc':'2.0','id':r['id'],'result':result}),flush=True)
+"#,
+    )
+    .unwrap();
+    let plugins = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../plugins")
+        .canonicalize()
+        .unwrap();
+    fs::write(
+        repo.join("bridle.toml"),
+        format!(
+            r#"[app]
+name="selection"
+[agent]
+runner_cmd=["/bin/echo","bypassed"]
+verify_cmd=["/bin/true"]
+[[plugins]]
+id="sandbox-worktree"
+source="{0}/sandbox-worktree"
+role="host"
+[[plugins]]
+id="budget-default"
+source="{0}/budget-default"
+role="host"
+[[plugins]]
+id="alternate"
+source="{1}"
+"#,
+            plugins.display(),
+            adapter.display()
+        ),
+    )
+    .unwrap();
+    materialize_plugins(
+        &repo,
+        &BootstrapOptions {
+            cache_dir: Some(tmp.path().join("cache")),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let d = Daemon::new_in_memory().await.unwrap();
+    let path = mount_and_approve_all(&d, &repo, "alternate").await;
+    let res = d
+        .handle_request(RpcRequest::new(
+            3,
+            "agent.start",
+            json!({"path":path,"objective":"hello"}),
+        ))
+        .await
+        .result
+        .unwrap();
+    let end = poll_until_terminal(&d, &path, res["run_id"].as_str().unwrap()).await;
+    assert_eq!(end["summary"], "alternate hello", "{end}");
+    assert_eq!(end["status"], "completed");
+    let events = d.handle_request(RpcRequest::new(4, "agent.events", json!({"path":path,"run_id":res["run_id"]}))).await.result.unwrap();
+    assert!(events.to_string().contains("argv_sha256"));
 }
 
 #[tokio::test]
@@ -200,7 +304,8 @@ role = "host"
     .unwrap();
 
     let daemon = Daemon::new_in_memory().await.unwrap();
-    let repo_str = mount_and_approve_all(&daemon, &repo).await;
+    let repo_str = mount_and_approve_all(&daemon, &repo, "runner-cli").await;
+    assert!(daemon.handle_request(RpcRequest::new(4,"command.run",json!({"path":repo_str,"command":"runner.run","args":{"run_id":"rogue","workspace":repo_str,"runner_cmd":["true"],"objective":"test"}}))).await.error.is_some());
 
     // 1. Security checks: caller-supplied `runner_cmd` and public `command.run` on `sandbox.exec` are rejected.
     let bad_argv = daemon
@@ -269,11 +374,18 @@ role = "host"
     assert!(changed.contains(&json!("notes.txt")));
     let diff = res_a["diff"].as_str().unwrap();
     assert!(diff.contains("+    return a + b"));
-    assert!(diff.contains("+repaired add()"), "untracked new file must appear in diff");
+    assert!(
+        diff.contains("+repaired add()"),
+        "untracked new file must appear in diff"
+    );
     assert_eq!(res_a["verification"][0]["exit_code"], 0);
     assert_eq!(res_a["usage"], "unknown");
     // Original repo untouched.
-    assert!(std::fs::read_to_string(repo.join("math_util.py")).unwrap().contains("a - b"));
+    assert!(
+        std::fs::read_to_string(repo.join("math_util.py"))
+            .unwrap()
+            .contains("a - b")
+    );
     assert!(!repo.join("notes.txt").exists());
 
     // 3. Test B: `blocked` -> `agent.deny` -> `cancelled`.
@@ -308,7 +420,8 @@ role = "host"
         .await
         .result
         .unwrap();
-    let res_lie = poll_until_terminal(&daemon, &repo_str, start_lie["run_id"].as_str().unwrap()).await;
+    let res_lie =
+        poll_until_terminal(&daemon, &repo_str, start_lie["run_id"].as_str().unwrap()).await;
     assert_eq!(res_lie["status"], "failed");
 
     // 5. Test D: Tampering with protected test file fails host verification.
@@ -321,7 +434,8 @@ role = "host"
         .await
         .result
         .unwrap();
-    let res_tamper = poll_until_terminal(&daemon, &repo_str, start_tamper["run_id"].as_str().unwrap()).await;
+    let res_tamper =
+        poll_until_terminal(&daemon, &repo_str, start_tamper["run_id"].as_str().unwrap()).await;
     assert_eq!(res_tamper["status"], "failed");
     assert!(
         res_tamper["error"]
@@ -340,8 +454,12 @@ role = "host"
         .await
         .result
         .unwrap();
-    let res_esc = poll_until_terminal(&daemon, &repo_str, start_esc["run_id"].as_str().unwrap()).await;
-    assert_eq!(res_esc["status"], "failed", "git escape attempt must fail: {res_esc}");
+    let res_esc =
+        poll_until_terminal(&daemon, &repo_str, start_esc["run_id"].as_str().unwrap()).await;
+    assert_eq!(
+        res_esc["status"], "failed",
+        "git escape attempt must fail: {res_esc}"
+    );
     assert!(
         res_esc["error"]
             .as_str()

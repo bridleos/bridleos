@@ -62,7 +62,7 @@ type PendingMap = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value>>>>>;
 
 /// Multiplexed, non-blocking out-of-process JSON-RPC 2.0 plugin communicating over stdin/stdout.
 ///
-/// Concurrent requests (such as `runner.cancel` while `runner.run` or `sandbox.exec` is active)
+/// Concurrent requests (such as `sandbox.cancel` while `sandbox.exec` is active)
 /// do not block each other, and a timed-out call removes its ID from `pending` so late replies
 /// never poison subsequent calls.
 pub struct StdioRpcInstance {
@@ -206,6 +206,8 @@ impl PluginRuntime for StdioRpcRuntime {
 
         let mut cmd = Command::new(&program);
         cmd.args(&manifest.runtime.args)
+            .env_remove("BRIDLE_SOCKET")
+            .env_remove("XDG_RUNTIME_DIR")
             .current_dir(plugin_dir)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

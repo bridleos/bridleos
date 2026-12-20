@@ -994,13 +994,10 @@ impl Daemon {
                     }),
                 )
                 .await;
-            if let Ok(ref b) = budget
-                && b.get("allowed") == Some(&json!(false))
-            {
-                let reason = b
-                    .get("reason")
+            if !matches!(&budget, Ok(b) if b["allowed"] == true) {
+                let reason = budget.as_ref().ok().and_then(|b| b.get("reason"))
                     .and_then(Value::as_str)
-                    .unwrap_or("budget exhausted");
+                    .unwrap_or("budget check failed or invalid reply");
                 let _ = store
                     .update_agent_run(
                         &run_id_bg,
@@ -1037,19 +1034,50 @@ impl Daemon {
                 json!({ "project_path": project_path_str, "run_id": run_id_bg, "step": "runner.executing" }),
             ));
 
-            // Confine the ENTIRE runner inside `exec.sandbox` (bwrap: --unshare-net, --unshare-pid, --clearenv).
-            let run_fut = plugins.call_service_command(
+            let mut cancellation = cancel_rx.clone();
+            let run_fut = async {
+                #[derive(serde::Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Plan { argv: Vec<String>, resume: bool }
+                let invalid = || bridle_plugin::PluginError::Protocol {
+                    plugin_id: "agent.runner".into(), message: "invalid or cancelled runner plan".into(),
+                };
+                let planning = plugins.call_service_command("agent.runner", "runner.plan", json!({
+                    "run_id":run_id_bg,"objective":objective_bg,"runner_cmd":agent_cfg.runner_cmd,
+                    "timeout_secs":agent_cfg.max_runtime_seconds,"max_output_bytes":agent_cfg.max_output_bytes
+                }));
+                let result = tokio::select! {
+                    _ = cancellation.changed() => return Err(invalid()),
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(agent_cfg.max_runtime_seconds.min(10))) => return Err(bridle_plugin::PluginError::Protocol { plugin_id: "agent.runner".into(), message: "planning timed out".into() }),
+                    result = planning => result?,
+                };
+                let plan: Plan = serde_json::from_value(result).map_err(|_| invalid())?;
+                if plan.argv.first().is_none_or(String::is_empty) || plan.argv.iter().any(|a| a.contains('\0')) || *cancellation.borrow() {
+                    return Err(invalid());
+                }
+                store.append_run_event(&run_id_bg, "run.planned", &json!({
+                    "resume": plan.resume, "substituted": plan.argv != agent_cfg.runner_cmd,
+                    "argv_sha256": bridle_plugin::manifest::argv_digest(&plan.argv),
+                })).await.map_err(|_| bridle_plugin::PluginError::Protocol {
+                    plugin_id: "agent.runner".into(), message: "cannot audit runner plan".into(),
+                })?;
+                if *cancellation.borrow() {
+                    return Err(invalid());
+                }
+                // Only the host can launch a plan, always inside bwrap.
+                plugins.call_service_command(
                 "exec.sandbox",
                 "sandbox.exec",
                 json!({
                     "workspace": workspace,
-                    "cmd": agent_cfg.runner_cmd,
+                    "cmd": plan.argv,
                     "run_id": run_id_bg,
                     "objective": objective_bg,
                     "timeout_secs": agent_cfg.max_runtime_seconds,
                     "max_output_bytes": agent_cfg.max_output_bytes,
                 }),
-            );
+            ).await
+            };
             tokio::pin!(run_fut);
 
             let mut was_cancelled = *cancel_rx.borrow();
@@ -1063,7 +1091,7 @@ impl Daemon {
                 })
             } else {
                 tokio::select! {
-                    res = &mut run_fut => res,
+                    biased;
                     _ = cancel_rx.changed() => {
                         was_cancelled = true;
                         let _ = plugins
@@ -1071,9 +1099,11 @@ impl Daemon {
                             .await;
                         run_fut.await
                     }
+                    res = &mut run_fut => res,
                 }
             };
 
+            was_cancelled |= *cancel_rx.borrow();
             let (final_status, summary, changed_files, diff_text, verification, usage, error_msg) =
                 if was_cancelled {
                     (

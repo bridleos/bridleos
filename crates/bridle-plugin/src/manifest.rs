@@ -189,6 +189,12 @@ impl Default for AgentConfig {
     }
 }
 
+/// Audit substitutions without persisting potentially sensitive arguments.
+pub fn argv_digest(argv: &[String]) -> String {
+    let bytes = serde_json::to_vec(argv).expect("string array");
+    format!("{:x}", Sha256::digest(bytes))
+}
+
 fn default_max_runtime() -> u64 {
     900
 }
