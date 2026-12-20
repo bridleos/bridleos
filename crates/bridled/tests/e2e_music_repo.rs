@@ -103,7 +103,9 @@ enabled = true
     assert!(html.contains("<span class=\"chord\">C</span>Morning light"));
 
     // 3. Check daemon.status reports the mounted project and active plugin.
-    let status = call_daemon(&sock, "daemon.status", json!({})).await.unwrap();
+    let status = call_daemon(&sock, "daemon.status", json!({}))
+        .await
+        .unwrap();
     assert_eq!(status["mounted_projects"][0]["name"], "my-songs");
 
     // 4. Compact turns into embedded libSQL synopsis and search via vector + FTS5.
@@ -177,7 +179,12 @@ enabled = true
     .await
     .unwrap();
     assert_eq!(inspected["plugin_id"], "song-to-html");
-    assert!(inspected["files"]["main.py"].as_str().unwrap().contains("render_song_html"));
+    assert!(
+        inspected["files"]["main.py"]
+            .as_str()
+            .unwrap()
+            .contains("render_song_html")
+    );
 
     // Mutating an unsandboxed stdio plugin must NOT execute the new code before user approval.
     let bad_mutate = call_daemon(
@@ -193,6 +200,33 @@ enabled = true
     .unwrap();
     assert_eq!(bad_mutate["status"], "pending_approval");
 
+    let inspect = || call_daemon(&sock, "learning.inspect", json!({"path":project_dir}));
+    let first = inspect().await.unwrap();
+    assert!(!first.to_string().contains("sunrise"));
+    assert!(!first.to_string().contains("sleep"));
+    let process = &first["evidence"][0];
+    assert_eq!(process["origin"], "process");
+    assert_eq!(process["intent"], "spawn");
+    assert_eq!(process["action"], "temporary.script");
+    assert_eq!(process["variant"], "python");
+    let row = &first["evidence"][1];
+    assert_eq!(row["action"], "song.render");
+    assert_eq!(row["outcome"], "ok");
+    assert_eq!(row["feedback"], "pending");
+    assert!(row["prediction"].is_null());
+    assert_eq!(
+        call_daemon(&sock, "trace.export", json!({"path":project_dir}))
+            .await
+            .unwrap()["exported_traces"],
+        0
+    );
+    call_daemon(
+        &sock,
+        "trace.feedback",
+        json!({"path":project_dir,"trace_id":row["trace_id"],"feedback":"accepted"}),
+    )
+    .await
+    .unwrap();
     let pred = call_daemon(
         &sock,
         "trace.predict",
@@ -219,7 +253,30 @@ enabled = true
     .await
     .unwrap();
     assert_eq!(rhythm["top_commands"][0]["command"], "song.render");
+    call_daemon(&sock, "learning.delete", json!({"path":project_dir}))
+        .await
+        .unwrap();
+    assert_eq!(
+        call_daemon(
+            &sock,
+            "memory.search",
+            json!({"path":project_dir,"query":"song","mode":"vector"})
+        )
+        .await
+        .unwrap()["hits"],
+        json!([])
+    );
 
+    assert_eq!(
+        call_daemon(
+            &sock,
+            "memory.search",
+            json!({"path":project_dir,"query":"song","mode":"fts"})
+        )
+        .await
+        .unwrap()["hits"],
+        json!([])
+    );
     // 8. Unmount and shut down cleanly.
     let unmount = call_daemon(
         &sock,
@@ -230,6 +287,8 @@ enabled = true
     .unwrap();
     assert_eq!(unmount["unmounted"], "my-songs");
 
-    let _ = call_daemon(&sock, "daemon.shutdown", json!({})).await.unwrap();
+    let _ = call_daemon(&sock, "daemon.shutdown", json!({}))
+        .await
+        .unwrap();
     server_task.await.unwrap();
 }

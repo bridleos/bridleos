@@ -1,5 +1,5 @@
 //! Editor-only recovery snapshots never enter context, command history, traces or events.
-use super::{Daemon, PluginManager, canonical_project_path, control, require_str};
+use super::{Daemon, PluginManager, canonical_project_path, control, learning, require_str};
 use serde_json::{Value, json};
 
 use super::bridge::Lease;
@@ -139,6 +139,8 @@ impl Daemon {
         {
             return Err((-32000, "inactive editor".into()));
         }
+        let store = project.store.clone();
+        let session = project.session_id.clone();
         drop(projects);
         drop(gateway);
         // The manager rejects duplicate command names across active plugins.
@@ -308,21 +310,40 @@ impl Daemon {
         }
         args["text"] = json!(text);
         args["title"] = json!(title);
-        let rendered = plugins
-            .call_command("song.render", args)
-            .await
-            .map_err(|_| (-32000, "preview failed".to_string()))?;
-        let _gateway = active().await?;
-        let mut editor = view.write().await;
-        if editor.revision != revision
-            || control.is_some_and(|id| id != editor.controls.layout().revision)
-        {
-            return Err(stale());
+        // Automatic editor refreshes and bridge renders are not clicks. The
+        // bridge records its own outcome only after editor acknowledgement.
+        let click = if control.is_some() {
+            Some((
+                learning::Attempt::begin(&store, &session, "button").await,
+                learning::theme(&args["theme"]),
+            ))
+        } else {
+            None
+        };
+        let result = async {
+            let rendered = plugins
+                .call_command("song.render", args)
+                .await
+                .map_err(|_| (-32000, "preview failed".to_string()))?;
+            let _gateway = active().await?;
+            let mut editor = view.write().await;
+            if editor.revision != revision
+                || control.is_some_and(|id| id != editor.controls.layout().revision)
+            {
+                return Err(stale());
+            }
+            let html = require_str(&rendered, "html")?;
+            if requested {
+                editor.ticket(&params).ok_or_else(stale)?.rendered = true;
+            }
+            Ok(json!({"html":html,"revision":revision}))
         }
-        let html = require_str(&rendered, "html")?;
-        if requested {
-            editor.ticket(&params).ok_or_else(stale)?.rendered = true;
+        .await;
+        if let Some((attempt, variant)) = click {
+            attempt
+                .finish("reuse", PREVIEW, variant, result.is_ok(), "pending")
+                .await;
         }
-        Ok(json!({"html":html,"revision":revision}))
+        result
     }
 }

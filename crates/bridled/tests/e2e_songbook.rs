@@ -79,6 +79,205 @@ async fn live_claude() {
 }
 
 const GOAL: &str = "Show this chart in dark mode";
+
+#[tokio::test]
+async fn learning_privacy_survives_restart() {
+    let mut s = Songbook::configured(false, "runner-cli", true).await;
+    let path = json!({"path":s.project});
+    let command = json!({"path":s.project,"command":"song.render","args":{"text":"SECRET-DRAFT","title":"SECRET-TITLE"}});
+    let socket = s.socket.clone();
+    let inspect = || call_daemon(&socket, "learning.inspect", path.clone());
+    for method in [
+        "learning.inspect",
+        "learning.delete",
+        "learning.configure",
+        "learning.feedback",
+    ] {
+        assert_eq!(web(&s, method, path.clone()).await.0, 403);
+    }
+    call_daemon(
+        &socket,
+        "events.emit",
+        json!({"topic":"song.preview","payload":{"project_path":s.project,"theme":"dark"}}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(inspect().await.unwrap()["evidence"], json!([]));
+    call_daemon(&socket, "command.run", command.clone())
+        .await
+        .unwrap();
+    assert!(
+        call_daemon(
+            &socket,
+            "command.run",
+            json!({"path":s.project,"command":"SECRET-UNKNOWN"})
+        )
+        .await
+        .is_err()
+    );
+    let data = inspect().await.unwrap();
+    assert!(!data.to_string().contains("SECRET"));
+    let rows = &data["evidence"];
+    assert_eq!(rows[0]["prediction"], "song.render");
+    assert_eq!(rows[0]["matched"], false);
+    assert_eq!(rows[0]["outcome"], "error");
+    assert!(rows[1]["matched"].is_null());
+    call_daemon(
+        &socket,
+        "trace.feedback",
+        json!({"path":s.project,"trace_id":rows[1]["trace_id"],"feedback":"corrected"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        call_daemon(&socket, "trace.export", path.clone())
+            .await
+            .unwrap()["exported_traces"],
+        0
+    );
+    assert_eq!(
+        call_daemon(&socket, "learning.inspect", json!({"path":s.other}))
+            .await
+            .unwrap()["evidence"],
+        json!([])
+    );
+    call_daemon(
+        &socket,
+        "learning.configure",
+        json!({"path":s.project,"enabled":false}),
+    )
+    .await
+    .unwrap();
+    s.restart_without_planner().await;
+    call_daemon(&socket, "command.run", command.clone())
+        .await
+        .unwrap();
+    let after = inspect().await.unwrap();
+    assert_eq!(after["enabled"], false);
+    assert!(
+        call_daemon(&socket, "memory.compact", path.clone())
+            .await
+            .is_err()
+    );
+    assert_eq!(after["evidence"].as_array().unwrap().len(), 2);
+    assert_eq!(after["evidence"][1]["feedback"], "corrected");
+    call_daemon(&socket, "learning.delete", path.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        inspect().await.unwrap(),
+        json!({"enabled":false,"evidence":[]})
+    );
+    call_daemon(
+        &socket,
+        "learning.configure",
+        json!({"path":s.project,"enabled":true}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        call_daemon(&socket, "rhythm.summary", path.clone())
+            .await
+            .unwrap()["top_commands"],
+        json!([])
+    );
+    call_daemon(&socket, "command.run", command).await.unwrap();
+    let after = inspect().await.unwrap();
+    assert!(after["evidence"][0]["prediction"].is_null());
+    assert_ne!(after["evidence"][0]["session"], rows[0]["session"]);
+    for name in ["state.db", "state.db-wal", "state.db-journal"] {
+        let file = s.project.join(".bridle").join(name);
+        if name == "state.db" || file.exists() {
+            assert!(
+                !std::fs::read(file)
+                    .unwrap()
+                    .windows(6)
+                    .any(|b| b == b"SECRET")
+            );
+        }
+    }
+}
+#[tokio::test]
+async fn learning_acknowledged_requests_cross_sessions() {
+    let mut s = Songbook::configured(true, "runner-cli", true).await;
+    let path = json!({"path":s.project});
+    for index in 0..2 {
+        if index == 1 {
+            s.restart_without_planner().await;
+        }
+        assert_eq!(web(&s, "songbook.open", json!({})).await.0, 200);
+        assert_eq!(web(&s,"context.publish",json!({"client":"owner","selection":"Dawn.txt","revision":0,"dirty":true,"draft":"SECRET-DRAFT"})).await.0,200);
+        let run = s.start_preview(GOAL).await;
+        let mut action = json!({"client":"owner","revision":1});
+        for _ in 0..200 {
+            let (_, reply) = web(&s, "preview.pending", action.clone()).await;
+            if reply["result"]["ticket"].is_string() {
+                action["ticket"] = reply["result"]["ticket"].clone();
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(action["ticket"].is_string());
+        action["text"] = json!("SECRET-DRAFT");
+        assert_eq!(web(&s, "song.preview", action.clone()).await.0, 200);
+        let pending = call_daemon(&s.socket, "learning.inspect", path.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            pending["evidence"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|r| r["action"] == "song.preview")
+                .count(),
+            index
+        );
+        assert_eq!(web(&s, "preview.applied", action).await.0, 200);
+        s.finish(&run, "completed").await;
+    }
+    let data = call_daemon(&s.socket, "learning.inspect", path.clone())
+        .await
+        .unwrap();
+    for private in ["SECRET", GOAL, "Dawn.txt"] {
+        assert!(!data.to_string().contains(private));
+    }
+    let rows: Vec<_> = data["evidence"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["action"] == "song.preview")
+        .collect();
+    assert_eq!(rows.len(), 2);
+    for row in &rows {
+        assert_eq!(row["origin"], "request");
+        assert_eq!(row["intent"], "temporary");
+        assert_eq!(row["variant"], "dark");
+        assert_eq!(row["outcome"], "ok");
+        assert_eq!(row["feedback"], "pending");
+    }
+    assert_ne!(rows[0]["session"], rows[1]["session"]);
+    assert_eq!(rows[0]["matched"], true);
+    assert_eq!(rows[0]["predicted_variant"], "dark");
+    assert!(rows[1]["matched"].is_null());
+    call_daemon(
+        &s.socket,
+        "learning.feedback",
+        json!({"path":s.project,"id":rows[0]["id"],"feedback":"corrected"}),
+    )
+    .await
+    .unwrap();
+    let data = call_daemon(&s.socket, "learning.inspect", path)
+        .await
+        .unwrap();
+    assert!(
+        data["evidence"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["action"] == "song.preview" && r["feedback"] == "corrected")
+    );
+}
+
 #[tokio::test]
 async fn routed_preview_is_pinned_before_consent() {
     let s = Songbook::with_provider(true, "agent-router").await;
@@ -514,6 +713,16 @@ async fn revoke_during_callback() {
             }
             "unavailable" => {
                 assert_eq!(s.finish(&run, "completed").await["summary"], "no editor");
+                let data = call_daemon(&s.socket, "learning.inspect", json!({"path":s.project}))
+                    .await
+                    .unwrap();
+                assert!(
+                    data["evidence"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|r| r["origin"] == "agent" && r["outcome"] == "error")
+                );
             }
             _ => {
                 assert_eq!(
@@ -648,6 +857,53 @@ async fn reviewed_control() {
         .to_string();
     assert!(events.contains("control.changed"));
     assert!(!events.contains("Unpublished"));
+    let data = call_daemon(&s.socket, "learning.inspect", json!({"path":s.project}))
+        .await
+        .unwrap();
+    assert!(!data.to_string().contains("Unpublished"));
+    let rows = data["evidence"].as_array().unwrap();
+    assert_eq!(rows.len(), 4, "{data}");
+    assert_eq!(rows[0]["action"], "control.undo");
+    assert_eq!(rows[0]["feedback"], "undone");
+    assert_eq!(rows[1]["origin"], "button");
+    assert_eq!(rows[1]["variant"], "dark");
+    assert_eq!(rows[2]["feedback"], "undone");
+    assert_eq!(rows[3]["feedback"], "rejected");
+    assert_eq!(rows[3]["variant"], "dark");
+    // Pausing prevents new observations, not retraction of an old approval.
+    confirm(propose(ask.clone()).await.unwrap()).await.unwrap();
+    for enabled in [false, true] {
+        call_daemon(
+            &s.socket,
+            "learning.configure",
+            json!({"path":s.project,"enabled":enabled}),
+        )
+        .await
+        .unwrap();
+        if !enabled {
+            let undo = propose(json!({"path":s.project,"target":ask["target"],"undo":true}))
+                .await
+                .unwrap();
+            confirm(undo).await.unwrap();
+        }
+    }
+    let data = call_daemon(&s.socket, "learning.inspect", json!({"path":s.project}))
+        .await
+        .unwrap();
+    assert_eq!(data["evidence"].as_array().unwrap().len(), 5);
+    assert_eq!(data["evidence"][0]["feedback"], "undone");
+    let next = propose(ask.clone()).await.unwrap();
+    call_daemon(
+        &s.socket,
+        "control.decline",
+        json!({"path":s.project,"proposal":next}),
+    )
+    .await
+    .unwrap();
+    let data = call_daemon(&s.socket, "learning.inspect", json!({"path":s.project}))
+        .await
+        .unwrap();
+    assert!(data["evidence"][0]["prediction"].is_null());
     std::fs::rename(
         s.project.join("charts/Dawn.txt"),
         s.project.join("charts/Moved.txt"),

@@ -7,6 +7,7 @@
 
 pub mod error;
 pub mod global;
+pub mod learning;
 pub mod memory;
 pub mod project;
 pub mod traces;

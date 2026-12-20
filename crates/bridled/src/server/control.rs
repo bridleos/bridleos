@@ -169,19 +169,41 @@ impl Controls {
 impl Daemon {
     pub(super) async fn control(&self, method: &str, params: Value) -> Result<Value, Error> {
         let path = canonical_project_path(&params)?;
-        let (plugins, session, view) = {
+        let (plugins, session, view, store) = {
             let projects = self.projects.read().await;
             let p = projects.get(&path).ok_or_else(conflict)?;
-            (p.plugins.clone(), p.session_id.clone(), p.view.clone())
+            (
+                p.plugins.clone(),
+                p.session_id.clone(),
+                p.view.clone(),
+                p.store.clone(),
+            )
         };
         if method == "control.decline" {
+            let attempt = learning::Attempt::begin(&store, &session, "review").await;
             let mut editor = view.write().await;
             if editor.controls.staged.is_none()
                 || editor.controls.staged.as_ref() != params.get("proposal")
             {
                 return Err(conflict());
             }
-            editor.controls.staged = None;
+            let staged = editor.controls.staged.take().ok_or_else(conflict)?;
+            let diff = &staged["diff"];
+            let (action, change) = if diff.get("add").is_some() {
+                ("control.add", "add")
+            } else {
+                ("control.undo", "remove")
+            };
+            drop(editor);
+            attempt
+                .finish(
+                    "decline",
+                    action,
+                    learning::theme(&diff[change]["theme"]),
+                    true,
+                    "rejected",
+                )
+                .await;
             return Ok(json!(true));
         }
         let confirm = method == "control.confirm";
@@ -286,11 +308,36 @@ impl Daemon {
             }
         };
         next.layout.revision = base.layout.revision.checked_add(1).ok_or_else(conflict)?;
-        controls.snapshot = commit(file, base, next).await?;
+        let (action, change, revision, feedback) = if next.layout.button.is_some() {
+            ("control.add", "add", next.layout.revision, "accepted")
+        } else {
+            ("control.undo", "remove", base.layout.revision, "undone")
+        };
+        let variant = learning::theme(&proposal["diff"][change]["theme"]);
+        let attempt = learning::Attempt::begin(&store, &session, "review")
+            .await
+            .revision(revision);
+        controls.snapshot = match commit(file, base, next).await {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                attempt
+                    .finish("confirm", action, variant, false, "pending")
+                    .await;
+                return Err(error);
+            }
+        };
         controls.staged = None;
         let layout = controls.layout().clone();
+        // Preserve revision order for a concurrent undo.
+        if change == "remove" && store.retract_approval("review", revision).await.is_err() {
+            warn!("could not retract learning approval");
+        }
+        attempt
+            .finish("confirm", action, variant, true, feedback)
+            .await;
         drop(editor);
         drop(gateway);
+
         self.event_log
             .push(Event::new(
                 "control.changed",

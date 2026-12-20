@@ -129,7 +129,7 @@ pub struct PluginSnapshot {
 /// Per-project `libSQL` store (`<project>/.bridle/state.db`).
 pub struct ProjectStore {
     _db: Database,
-    conn: Connection,
+    pub(crate) conn: Connection,
 }
 
 impl ProjectStore {

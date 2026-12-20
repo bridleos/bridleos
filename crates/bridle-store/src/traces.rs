@@ -5,6 +5,23 @@ use serde_json::Value;
 use crate::error::{Result, StoreError};
 
 pub const TRACE_MIGRATIONS: &str = r#"
+CREATE TABLE IF NOT EXISTS learning_config (
+    singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+    enabled INTEGER NOT NULL DEFAULT 1,
+    epoch INTEGER NOT NULL DEFAULT 0,
+    purge INTEGER NOT NULL DEFAULT 0
+);
+INSERT OR IGNORE INTO learning_config(singleton) VALUES(1);
+CREATE TABLE IF NOT EXISTS evidence (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts INTEGER NOT NULL DEFAULT (unixepoch()),
+    session TEXT NOT NULL, origin TEXT NOT NULL, intent TEXT NOT NULL,
+    action TEXT NOT NULL, variant TEXT, outcome TEXT NOT NULL,
+    prediction TEXT, predicted_variant TEXT, matched INTEGER, trace_id INTEGER UNIQUE,
+    subject INTEGER, feedback TEXT NOT NULL CHECK(feedback IN ('accepted','pending','rejected','corrected','undone'))
+);
+CREATE INDEX IF NOT EXISTS evidence_subject ON evidence(origin,subject) WHERE subject IS NOT NULL;
+
 CREATE TABLE IF NOT EXISTS tool_traces (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     ts INTEGER NOT NULL DEFAULT (unixepoch()),
@@ -16,6 +33,28 @@ CREATE TABLE IF NOT EXISTS tool_traces (
     feedback TEXT NOT NULL DEFAULT 'pending'
 );
 
+-- Keep the old command APIs atomic with evidence without copying payloads.
+CREATE TRIGGER IF NOT EXISTS command_evidence AFTER INSERT ON evidence
+WHEN NEW.origin='command' BEGIN
+    INSERT INTO tool_traces(input_text,predicted_cmd,actual_cmd,feedback)
+        VALUES(NEW.intent, NEW.prediction, NEW.action,NEW.feedback);
+    UPDATE evidence SET trace_id=last_insert_rowid() WHERE id=NEW.id;
+    INSERT INTO turns(input_text,command_run,outcome) VALUES(NEW.intent,NEW.action,NEW.outcome);
+END;
+
+
+CREATE TRIGGER IF NOT EXISTS sync_feedback AFTER UPDATE OF feedback ON evidence WHEN NEW.trace_id IS NOT NULL BEGIN
+    UPDATE tool_traces SET feedback=NEW.feedback WHERE id=NEW.trace_id AND feedback!=NEW.feedback;
+END;
+CREATE TRIGGER IF NOT EXISTS sync_trace_feedback AFTER UPDATE OF feedback ON tool_traces BEGIN
+    UPDATE evidence SET feedback=NEW.feedback WHERE trace_id=NEW.id AND feedback!=NEW.feedback;
+END;
+CREATE TRIGGER IF NOT EXISTS purge_learning AFTER UPDATE OF purge ON learning_config BEGIN
+    DELETE FROM evidence;
+    DELETE FROM tool_traces;
+    DELETE FROM turns;
+    DELETE FROM memory_synopses;
+END;
 CREATE TABLE IF NOT EXISTS lora_adapters (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     name TEXT NOT NULL,
@@ -68,38 +107,40 @@ pub async fn record_trace(
     feedback: &str,
 ) -> Result<i64> {
     let args_json = serde_json::to_string(args)?;
-    conn.execute(
+    let mut rows = conn.query(
         "INSERT INTO tool_traces (input_text, predicted_cmd, actual_cmd, args_json, confidence, feedback)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+         SELECT ?1, ?2, ?3, ?4, ?5, ?6 FROM learning_config WHERE enabled=1 RETURNING id",
         params![input_text, predicted_cmd, actual_cmd, args_json, confidence, feedback],
     )
     .await?;
 
-    let mut rows = conn.query("SELECT last_insert_rowid()", ()).await?;
     let id: i64 = rows
         .next()
         .await?
-        .ok_or_else(|| StoreError::NotFound("last_insert_rowid".into()))?
+        .ok_or_else(|| StoreError::NotFound("learning disabled".into()))?
         .get(0)?;
     Ok(id)
 }
 
 pub async fn set_trace_feedback(conn: &Connection, trace_id: i64, feedback: &str) -> Result<()> {
-    conn.execute(
-        "UPDATE tool_traces SET feedback = ?1 WHERE id = ?2",
+    let updated = conn.execute(
+        "UPDATE tool_traces SET feedback = ?1 WHERE id = ?2 AND (SELECT enabled FROM learning_config)",
         params![feedback, trace_id],
     )
     .await?;
+    if updated == 0 {
+        return Err(StoreError::NotFound("trace unavailable".into()));
+    }
     Ok(())
 }
 
-/// Return high-signal traces (`accepted` or `corrected`) suitable for Cactus Needle fine-tuning.
+/// Return accepted traces. A correction does not endorse the original action.
 pub async fn list_curated_traces(conn: &Connection, limit: i64) -> Result<Vec<ToolTrace>> {
     let mut rows = conn
         .query(
             "SELECT id, ts, input_text, predicted_cmd, actual_cmd, args_json, confidence, feedback
              FROM tool_traces
-             WHERE feedback IN ('accepted', 'corrected')
+             WHERE feedback = 'accepted' AND (SELECT enabled FROM learning_config)
              ORDER BY id DESC
              LIMIT ?1",
             params![limit],
@@ -129,7 +170,8 @@ pub async fn command_habits(conn: &Connection, limit: i64) -> Result<Vec<Command
         .query(
             "SELECT actual_cmd, COUNT(*) AS cnt
              FROM tool_traces
-             WHERE feedback != 'undone'
+             WHERE feedback IN ('pending','accepted') AND (SELECT enabled FROM learning_config)
+             AND NOT EXISTS (SELECT 1 FROM evidence WHERE trace_id=tool_traces.id AND outcome!='ok')
              GROUP BY actual_cmd
              ORDER BY cnt DESC
              LIMIT ?1",

@@ -24,6 +24,7 @@ use tracing::{error, info, warn};
 
 mod bridge;
 mod control;
+mod learning;
 mod provider;
 mod session;
 mod view;
@@ -107,6 +108,7 @@ struct ActiveRunHandle {
 }
 
 struct MountedProject {
+    learning_admin: tokio::sync::Mutex<()>,
     lockfile: Option<Lockfile>,
     session_id: String,
     initial_cursor: u64,
@@ -294,6 +296,7 @@ impl Daemon {
             "memory.compact" => self.handle_memory_compact(params).await,
             "memory.search" => self.handle_memory_search(params).await,
             "intel.route" => self.handle_intel_route(params).await,
+            "learning.inspect" | "learning.configure" | "learning.delete" | "learning.feedback" => self.learning(method, params).await,
             "trace.predict" => self.handle_trace_predict(params).await,
             "trace.feedback" => self.handle_trace_feedback(params).await,
             "trace.export" => self.handle_trace_export(params).await,
@@ -470,6 +473,7 @@ impl Daemon {
             path.clone(),
             MountedProject {
                 lockfile,
+                learning_admin: tokio::sync::Mutex::new(()),
                 session_id: session::new_id(),
                 initial_cursor: self.event_log.next_seq.load(Ordering::Relaxed) - 1,
                 name: project_name.clone(),
@@ -774,7 +778,7 @@ impl Daemon {
                 proj.plugins.clone(),
                 proj.active_runs.clone(),
                 match target {
-                    Some(t) => Some(bridge::Grant::capture(proj, t).await?),
+                    Some(t) => Some(bridge::Grant::capture(proj, t, &objective).await?),
                     None => None,
                 },
                 proj.session_id.clone(),
@@ -911,6 +915,7 @@ impl Daemon {
                 &run_id,
                 &objective,
                 grant,
+                session,
                 agent_cfg,
                 project_ctx,
                 store,
@@ -934,6 +939,7 @@ impl Daemon {
         run_id: &str,
         objective: &str,
         grant: Option<bridge::Grant>,
+        session: String,
         agent_cfg: bridle_plugin::AgentConfig,
         project_ctx: Context,
         store: Arc<ProjectStore>,
@@ -1083,6 +1089,8 @@ impl Daemon {
                 })).await.map_err(|_| bridle_plugin::PluginError::Protocol {
                     plugin_id: "agent.runner".into(), message: "cannot audit runner plan".into(),
                 })?;
+                let script = learning::policy::script(&plan.argv[0], &plan.argv[1..]);
+                let attempt = learning::Attempt::begin(&store, &session, "runner").await;
                 if *cancellation.borrow() {
                     return Err(invalid());
                 }
@@ -1095,11 +1103,15 @@ impl Daemon {
                     "timeout_secs": agent_cfg.max_runtime_seconds,
                     "max_output_bytes": agent_cfg.max_output_bytes,
                 });
-                if let Some(grant) = &grant {
+                let result = if let Some(grant) = &grant {
                     grant.execute(&plugins, &store, exec, cancellation.clone(), started).await
                 } else {
                     plugins.call_service_command("exec.sandbox", "sandbox.exec", exec).await
-                }
+                };
+                let ok = result.as_ref().is_ok_and(|v| v["exit_code"] == 0 && v["timed_out"] != true && v["cancelled"] != true);
+                let action = if script.is_some() { "temporary.script" } else { "runner.execute" };
+                attempt.finish("delegate", action, script, ok, "pending").await;
+                result
             };
             tokio::pin!(run_fut);
 
@@ -1380,7 +1392,7 @@ impl Daemon {
     async fn handle_agent_approve(&self, params: Value) -> Result<Value, (i64, String)> {
         let path = canonical_project_path(&params)?;
         let run_id = require_str(&params, "run_id")?;
-        let (agent_cfg, project_ctx, store, plugins, active_runs) = {
+        let (agent_cfg, project_ctx, store, plugins, active_runs, session) = {
             let projects = self.projects.read().await;
             let proj = projects
                 .get(&path)
@@ -1391,6 +1403,7 @@ impl Daemon {
                 proj.store.clone(),
                 proj.plugins.clone(),
                 proj.active_runs.clone(),
+                proj.session_id.clone(),
             )
         };
         let run = store
@@ -1414,7 +1427,7 @@ impl Daemon {
             let projects = self.projects.read().await;
             let captured = match projects.get(&path) {
                 Some(p) if p.session_id == event.payload["session"] && Arc::ptr_eq(&plugins, &p.plugins) => {
-                    bridge::Grant::capture(p, &event.payload["target"]).await
+                    bridge::Grant::capture(p, &event.payload["target"], &run.objective).await
                 }
                 _ => Err((-32000, "expired session".to_string())),
             };
@@ -1476,6 +1489,7 @@ impl Daemon {
                 run_id,
                 &run.objective,
                 grant,
+                session,
                 agent_cfg,
                 project_ctx,
                 store.clone(),
@@ -1779,34 +1793,14 @@ impl Daemon {
             .get(&path)
             .ok_or_else(|| (-32004, format!("project not mounted: {}", path.display())))?;
 
-        let result = proj.plugins.call_command(command, args.clone()).await;
+        let attempt = learning::Attempt::begin(&proj.store, &proj.session_id, "command").await;
+        // Do not persist caller-supplied names unless in the active catalog.
+        let commands = proj.plugins.list_commands().await;
+        let action = commands.iter().find(|c| c.name == command && command.len() <= 128)
+            .map_or("unlisted", |c| c.name.as_str());
+        let result = proj.plugins.call_command(command, args).await;
         let outcome_label = if result.is_ok() { "ok" } else { "error" };
-        let input_str = format!("{command} {args}");
-        let shadow = self
-            .needle
-            .predict_shadow(&proj.store, &input_str)
-            .await
-            .ok()
-            .flatten();
-        let predicted_cmd = shadow.as_ref().map(|p| p.command.as_str());
-        let confidence = shadow.as_ref().map_or(0.0, |p| f64::from(p.confidence));
-        let default_feedback = if result.is_ok() { "accepted" } else { "pending" };
-
-        let _ = proj
-            .store
-            .record_turn(&input_str, None, Some(command), Some(outcome_label), None)
-            .await;
-        let _ = proj
-            .store
-            .record_trace(
-                &input_str,
-                predicted_cmd,
-                command,
-                &args,
-                confidence,
-                default_feedback,
-            )
-            .await;
+        attempt.finish("invoke", action, None, result.is_ok(), "pending").await;
 
         proj.project_ctx.emit(Event::new(
             "command.completed",
@@ -1882,11 +1876,12 @@ impl Daemon {
             .get("trace_id")
             .and_then(Value::as_i64)
             .ok_or_else(|| (-32602, "missing integer 'trace_id'".to_string()))?;
-        let feedback = require_str(&params, "feedback")?;
+        let feedback = learning::feedback(&params)?;
         let projects = self.projects.read().await;
         let proj = projects
             .get(&path)
             .ok_or_else(|| (-32004, format!("project not mounted: {}", path.display())))?;
+        let _guard = proj.learning_admin.lock().await;
         proj.store
             .set_trace_feedback(trace_id, feedback)
             .await
@@ -1984,6 +1979,10 @@ impl Daemon {
             .get(&path)
             .ok_or_else(|| (-32004, format!("project not mounted: {}", path.display())))?;
 
+        let _guard = proj.learning_admin.lock().await;
+        if proj.store.learning_epoch().await.map_err(|e| (-32000, e.to_string()))?.is_none() {
+            return Err((-32000, "learning disabled".into()));
+        }
         let summary = compact_recent_turns(&proj.store, &self.embedder, limit)
             .await
             .map_err(|e| (-32000, e.to_string()))?;
@@ -2045,11 +2044,16 @@ impl Daemon {
             .get(&path)
             .ok_or_else(|| (-32004, format!("project not mounted: {}", path.display())))?;
 
-        let info = proj
-            .supervisor
-            .start(name, program, &args, &path)
-            .await
-            .map_err(|e| (-32000, e.to_string()))?;
+        let script = learning::policy::script(program, &args);
+        let attempt = if script.is_some() {
+            Some(learning::Attempt::begin(&proj.store, &proj.session_id, "process").await)
+        } else { None };
+        let started = proj.supervisor.start(name, program, &args, &path).await;
+        if let Some(attempt) = attempt {
+            // This observes spawn, not eventual exit or user acceptance.
+            attempt.finish("spawn", "temporary.script", script, started.is_ok(), "pending").await;
+        }
+        let info = started.map_err(|e| (-32000, e.to_string()))?;
         Ok(serde_json::to_value(info).unwrap_or(Value::Null))
     }
 

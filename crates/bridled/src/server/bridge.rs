@@ -16,6 +16,9 @@ const TOOLS: &[&str] = &[
 ];
 
 pub(super) struct Grant {
+    requested: tokio::sync::Mutex<Option<&'static str>>,
+    session_id: String,
+    store: Arc<ProjectStore>,
     tools: Vec<String>,
     ttl: Duration,
     project: String,
@@ -36,7 +39,11 @@ impl Grant {
     pub(super) fn tools(&self) -> &[String] {
         &self.tools
     }
-    pub(super) async fn capture(p: &MountedProject, target: &Value) -> Result<Self, (i64, String)> {
+    pub(super) async fn capture(
+        p: &MountedProject,
+        target: &Value,
+        objective: &str,
+    ) -> Result<Self, (i64, String)> {
         #[derive(serde::Deserialize)]
         #[serde(deny_unknown_fields)]
         struct Target {
@@ -74,6 +81,9 @@ impl Grant {
             return Err((-32602, "stale or invalid bridge target".into()));
         }
         Ok(Self {
+            requested: tokio::sync::Mutex::new(learning::policy::requested_theme(objective)),
+            session_id: p.session_id.clone(),
+            store: p.store.clone(),
             ttl: Duration::from_secs(ttl),
             tools,
             project: p.name.clone(),
@@ -126,6 +136,34 @@ impl Grant {
         }
     }
 
+    async fn observed_preview(
+        &self,
+        args: Value,
+        plugins: &PluginManager,
+        lease: &Lease,
+    ) -> Result<Value, &'static str> {
+        let mut requested = self.requested.lock().await;
+        let variant = learning::theme(&args["theme"]);
+        let explicit = variant.is_some() && *requested == variant;
+        let origin = if explicit { "request" } else { "agent" };
+        let attempt = learning::Attempt::begin(&self.store, &self.session_id, origin).await;
+        let result = self.invoke(view::PREVIEW, args, plugins, lease).await;
+        // Only one acknowledged callback can satisfy a given user objective.
+        if explicit && result.is_ok() {
+            *requested = None;
+        }
+        attempt
+            .finish(
+                "temporary",
+                view::PREVIEW,
+                variant,
+                result.is_ok(),
+                "pending",
+            )
+            .await;
+        result
+    }
+
     /// No raw daemon dispatch. Validate against discovery AND the closed host
     /// allowlist. Record only operation names and revisions, never buffers.
     pub(super) async fn serve(
@@ -147,6 +185,7 @@ impl Grant {
         if auth != nonce.as_bytes() {
             return Ok(());
         }
+
         for _ in 0..64 {
             let mut line = String::new();
             (&mut reader).take(16384).read_line(&mut line).await?;
@@ -188,12 +227,15 @@ impl Grant {
                             return Err("invalid theme");
                         }
                         invoked = true;
-                        let result = self.invoke(name, args, plugins, &lease).await?;
+                        let result = self.observed_preview(args, plugins, &lease).await?;
                         // Only the editor's acknowledgement can produce proof.
                         theme = requested;
                         return Ok(result);
                     }
                     invoked = true;
+                    if name == view::PREVIEW {
+                        return self.observed_preview(args, plugins, &lease).await;
+                    }
                     self.invoke(name, args, plugins, &lease).await
                 })
                 .await;

@@ -212,7 +212,15 @@ source="{1}"
     let end = poll_until_terminal(&d, &path, res["run_id"].as_str().unwrap()).await;
     assert_eq!(end["summary"], "alternate hello", "{end}");
     assert_eq!(end["status"], "completed");
-    let events = d.handle_request(RpcRequest::new(4, "agent.events", json!({"path":path,"run_id":res["run_id"]}))).await.result.unwrap();
+    let events = d
+        .handle_request(RpcRequest::new(
+            4,
+            "agent.events",
+            json!({"path":path,"run_id":res["run_id"]}),
+        ))
+        .await
+        .result
+        .unwrap();
     assert!(events.to_string().contains("argv_sha256"));
 }
 
@@ -369,6 +377,20 @@ role = "host"
 
     let res_a = poll_until_terminal(&daemon, &repo_str, &run_a_id).await;
     assert_eq!(res_a["status"], "completed", "res_a: {res_a}");
+    let learned = daemon
+        .handle_request(RpcRequest::new(
+            1,
+            "learning.inspect",
+            json!({"path":repo_str}),
+        ))
+        .await
+        .result
+        .unwrap();
+    assert_eq!(learned["evidence"][0]["origin"], "runner");
+    assert_eq!(learned["evidence"][0]["action"], "temporary.script");
+    assert_eq!(learned["evidence"][0]["variant"], "python");
+    assert_eq!(learned["evidence"][0]["outcome"], "ok");
+    assert!(!learned.to_string().contains("math_util"));
     let changed = res_a["changed_files"].as_array().unwrap();
     assert!(changed.contains(&json!("math_util.py")));
     assert!(changed.contains(&json!("notes.txt")));
