@@ -107,6 +107,7 @@ struct ActiveRunHandle {
 }
 
 struct MountedProject {
+    lockfile: Option<Lockfile>,
     session_id: String,
     initial_cursor: u64,
     name: String,
@@ -406,29 +407,6 @@ impl Daemon {
                         ));
                         continue;
                     }
-                    if let Some(ref lf) = lockfile
-                        && let Some(locked) = lf.get(&pref.id)
-                    {
-                        match bundle_plugin_dir(&plugin_dir) {
-                            Ok((_, actual_hash)) if actual_hash != locked.sha256 => {
-                                prepared.push((
-                                    pref,
-                                    plugin_dir,
-                                    None,
-                                    Some(format!(
-                                        "lockfile hash mismatch for '{}': expected {}, got {}",
-                                        pref.id, locked.sha256, actual_hash
-                                    )),
-                                ));
-                                continue;
-                            }
-                            Err(err) => {
-                                prepared.push((pref, plugin_dir, None, Some(err.to_string())));
-                                continue;
-                            }
-                            _ => {}
-                        }
-                    }
                     prepared.push((pref, plugin_dir, Some(pm), None));
                 }
                 Err(err) => prepared.push((pref, plugin_dir, None, Some(err.to_string()))),
@@ -449,7 +427,9 @@ impl Daemon {
                 continue;
             }
             let role_override = (pref.role == PluginRole::Host).then_some(PluginRole::Host);
-            match manager.mount_or_reload_with_role(&plugin_dir, role_override).await {
+            let pin = lockfile.as_ref().and_then(|lf| lf.get(&pref.id))
+                .map(|p| p.sha256.as_str());
+            match manager.mount_project_plugin(&plugin_dir, role_override, &pref.id, pin).await {
                 Ok(ReloadOutcome::Active {
                     plugin_id,
                     version,
@@ -489,6 +469,7 @@ impl Daemon {
         self.projects.write().await.insert(
             path.clone(),
             MountedProject {
+                lockfile,
                 session_id: session::new_id(),
                 initial_cursor: self.event_log.next_seq.load(Ordering::Relaxed) - 1,
                 name: project_name.clone(),
@@ -573,6 +554,14 @@ impl Daemon {
     async fn handle_plugin_approve(&self, params: Value) -> Result<Value, (i64, String)> {
         let path = canonical_project_path(&params)?;
         let plugin_id = require_str(&params, "plugin_id")?;
+        let expected_sha256 = match params.get("expected_sha256") {
+            None => None,
+            Some(Value::String(pin))
+                if pin.len() == 64 && pin.bytes().all(|b| b.is_ascii_hexdigit()) => {
+                    Some(pin.to_ascii_lowercase())
+                }
+            _ => return Err((-32602, "expected_sha256 must be 64 hexadecimal digits".into())),
+        };
         let caps: Vec<Capability> = serde_json::from_value(
             params
                 .get("capabilities")
@@ -587,7 +576,7 @@ impl Daemon {
             .ok_or_else(|| (-32004, format!("project not mounted: {}", path.display())))?;
         let outcome = proj
             .plugins
-            .approve(plugin_id, &caps, "user")
+            .approve_checked(plugin_id, &caps, "user", expected_sha256.as_deref())
             .await
             .map_err(|e| (-32000, e.to_string()))?;
 
@@ -613,9 +602,11 @@ impl Daemon {
                     path.join(&pref.source)
                 };
                 let role_override = (pref.role == PluginRole::Host).then_some(PluginRole::Host);
+                let pin = proj.lockfile.as_ref().and_then(|lf| lf.get(&pref.id))
+                    .map(|p| p.sha256.as_str());
                 let _ = proj
                     .plugins
-                    .mount_or_reload_with_role(&plugin_dir, role_override)
+                    .mount_project_plugin(&plugin_dir, role_override, &pref.id, pin)
                     .await;
             }
         }

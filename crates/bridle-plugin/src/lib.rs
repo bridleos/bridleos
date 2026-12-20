@@ -69,6 +69,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn split_host_approval_uses_pending_path_role_and_exact_bundle() {
+        use bridle_core::PluginRole;
+        let root = Context::root();
+        let mgr = test_manager(&root).await;
+        let tmp = tempdir().unwrap();
+        let old = tmp.path().join("old");
+        let new = tmp.path().join("new");
+        scaffold_python_plugin(&old, "echoer", "old", "echo.say").unwrap();
+        mount_and_approve_stdio(&mgr, &old, "echoer").await;
+        std::fs::write(old.join("unreviewed.py"), "# new code").unwrap();
+        assert!(mgr.approve("echoer", &[Capability::ProcessSpawn], "user").await.is_err());
+        scaffold_python_plugin(&new, "echoer", "new", "echo.say").unwrap();
+        let file = new.join("plugin.toml");
+        let toml = std::fs::read_to_string(&file).unwrap()
+            .replace("inject = []", "provide = ['example.bus']");
+        std::fs::write(&file, &toml).unwrap();
+        let result = mgr.mount_or_reload_with_role(&new, Some(PluginRole::Host)).await.unwrap();
+        assert!(matches!(result, ReloadOutcome::PendingApproval { .. }));
+        let host = [Capability::ServiceProvideHost];
+        let result = mgr.approve("echoer", &host, "user").await.unwrap();
+        assert!(matches!(result, ReloadOutcome::PendingApproval { ref pending, .. }
+            if pending == &[Capability::ProcessSpawn]));
+        std::fs::write(&file, toml.replace("echoer", "other")).unwrap();
+        let spawn = [Capability::ProcessSpawn];
+        assert!(mgr.approve("echoer", &spawn, "user").await.is_err());
+        std::fs::write(&file, toml).unwrap();
+        let result = mgr.reload("echoer").await.unwrap();
+        assert!(matches!(result, ReloadOutcome::PendingApproval { ref pending, .. }
+            if pending == &[Capability::ProcessSpawn]));
+        let result = mgr.approve("echoer", &spawn, "user").await.unwrap();
+        assert!(matches!(result, ReloadOutcome::Active { .. }));
+        assert_eq!(mgr.list_services().await[0].role, PluginRole::Host);
+        assert_eq!(mgr.inspect("echoer").await.unwrap().dir, new.to_str().unwrap());
+        root.dispose().await;
+    }
+
+    #[tokio::test]
     async fn scaffold_mount_hot_reload_protect_approve_and_rollback() {
         let tmp = tempdir().unwrap();
         let plugin_dir = tmp.path().join("song-to-html");
@@ -133,6 +170,7 @@ mod tests {
 
         // 5. Introduce a syntax error -> approving broken code fails staging, v0.2.0 stays live!
         std::fs::write(plugin_dir.join("main.py"), "this is broken python (((").unwrap();
+        assert!(matches!(mgr.reload("song-to-html").await.unwrap(), ReloadOutcome::PendingApproval { .. }));
         assert!(
             mgr.approve("song-to-html", &[Capability::ProcessSpawn], "user")
                 .await

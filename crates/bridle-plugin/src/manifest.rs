@@ -560,6 +560,21 @@ pub fn validate_relative_bundle_path(rel: &str) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn snapshot_bytes(content: &str) -> Result<(bool, Vec<u8>)> {
+    let (is_exec, rest) = match content.strip_prefix(EXEC_SNAPSHOT_PREFIX) {
+        Some(r) => (true, r),
+        None => (false, content),
+    };
+    let bytes = if let Some(b64) = rest.strip_prefix(BINARY_SNAPSHOT_PREFIX) {
+        decode_base64(b64).map_err(|msg| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, msg)
+        })?
+    } else {
+        rest.as_bytes().to_vec()
+    };
+    Ok((is_exec, bytes))
+}
+
 /// Restores a snapshot's files (both UTF-8 text and base64-encoded binary assets) into `dir`
 /// atomically via temp-file + rename (avoiding `ETXTBSY` on running binaries) and restores
 /// executable mode bits.
@@ -572,17 +587,7 @@ pub fn restore_plugin_files(dir: impl AsRef<Path>, files: &BTreeMap<String, Stri
         if let Some(parent) = dest.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let (is_exec, rest) = match content.strip_prefix(EXEC_SNAPSHOT_PREFIX) {
-            Some(r) => (true, r),
-            None => (false, content.as_str()),
-        };
-        let bytes = if let Some(b64) = rest.strip_prefix(BINARY_SNAPSHOT_PREFIX) {
-            decode_base64(b64).map_err(|msg| {
-                std::io::Error::new(std::io::ErrorKind::InvalidData, msg)
-            })?
-        } else {
-            rest.as_bytes().to_vec()
-        };
+        let (is_exec, bytes) = snapshot_bytes(content)?;
 
         // Write to sibling temp file and rename atomically to avoid ETXTBSY / partial writes.
         let file_name = dest

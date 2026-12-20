@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use bridle_core::{
-    Capability, ConsequenceTier, Context, Event, FiberId, PluginRole, PolicyDecision, PolicyGate,
+    Capability, CapabilitySet, ConsequenceTier, Context, Event, FiberId, PluginRole, PolicyDecision, PolicyGate,
     is_privileged_host_service,
 };
 use bridle_store::{GlobalStore, ProjectStore};
@@ -128,7 +128,10 @@ pub enum ReloadOutcome {
 
 struct ActivePlugin {
     manifest: PluginManifest,
+    hash: String,
     role: PluginRole,
+    role_override: Option<PluginRole>,
+    runtime_dir: PathBuf,
     dir: PathBuf,
     fiber: Context,
     instance: Arc<Box<dyn PluginInstance>>,
@@ -145,6 +148,14 @@ struct ProvidedServiceRecord {
 struct PendingEntry {
     dir: PathBuf,
     role_override: Option<PluginRole>,
+    hash: String,
+    reviewed: CapabilitySet,
+}
+
+struct Approval<'a> {
+    caps: &'a [Capability],
+    granted_by: &'a str,
+    pinned: bool,
 }
 
 /// Manages mounted plugins for a project with blue/green hot-reload,
@@ -206,13 +217,66 @@ impl PluginManager {
         plugin_dir: impl AsRef<Path>,
         role_override: Option<PluginRole>,
     ) -> Result<ReloadOutcome> {
-        let dir = plugin_dir.as_ref().to_path_buf();
-        let (manifest, raw_toml) = PluginManifest::load_from_dir(&dir)?;
-        let plugin_id = manifest.plugin.id.clone();
-        let effective_role = manifest.effective_role(role_override);
+        self.mount(
+            plugin_dir.as_ref().to_owned(),
+            role_override,
+            None,
+            None,
+            None,
+        )
+        .await
+    }
 
-        // Compute bundle + digest early so host approvals are bound to exact code + services.
+    /// Check project identity and lock against the actual bundle used for activation.
+    pub async fn mount_project_plugin(
+        &self,
+        dir: &Path,
+        role_override: Option<PluginRole>,
+        id: &str,
+        lock: Option<&str>,
+    ) -> Result<ReloadOutcome> {
+        self.mount(dir.to_owned(), role_override, Some(id), lock, None)
+            .await
+    }
+
+    async fn mount(
+        &self,
+        dir: PathBuf,
+        role_override: Option<PluginRole>,
+        expected_id: Option<&str>,
+        expected_hash: Option<&str>,
+        approval: Option<Approval<'_>>,
+    ) -> Result<ReloadOutcome> {
         let (files, hash) = bundle_plugin_dir(&dir)?;
+        if let Some(pin) = expected_hash && pin != hash {
+            if approval.is_some() {
+                return Err(PluginError::InvalidArguments {
+                    command: "plugin.approve".into(),
+                    errors: vec!["bundle changed; reload and review the plugin again".into()],
+                });
+            }
+            return Err(PluginError::LockfileMismatch {
+                plugin_id: expected_id.unwrap_or_default().into(),
+                expected: pin.into(),
+                actual: hash,
+            });
+        }
+        // Never reopen a project manifest after hashing the bundle.
+        let encoded = files.get("plugin.toml")
+            .ok_or_else(|| PluginError::NotFound("plugin.toml".into()))?;
+        let raw_toml = String::from_utf8(crate::manifest::snapshot_bytes(encoded)?.1)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        let manifest = PluginManifest::parse_str(&raw_toml)?;
+        let plugin_id = manifest.plugin.id.clone();
+        if let Some(id) = expected_id
+            && id != plugin_id
+        {
+            return Err(PluginError::InvalidManifest {
+                plugin_id: id.into(),
+                reason: format!("unexpected plugin.id '{plugin_id}'"),
+            });
+        }
+        let effective_role = manifest.effective_role(role_override);
 
         // 0. Host-service privilege & duplicate command enforcement.
         self.check_service_and_command_collisions(&plugin_id, effective_role, &manifest)
@@ -234,53 +298,134 @@ impl PluginManager {
         // All unsandboxed stdio plugins and all host/privileged providers require hash-bound
         // trust for `(bundle_hash, provided_services)` stored in `GlobalStore`.
         let requested = manifest.effective_capabilities(role_override);
-        let granted = self
-            .global_store
-            .list_grants(&self.project_key, &plugin_id)
-            .await?;
         let is_stdio = matches!(
             manifest.runtime.kind,
             RuntimeKind::RpcStdio | RuntimeKind::McpStdio
         );
         let is_host_gated =
             effective_role == PluginRole::Host || manifest.provides_privileged_service();
-        let needs_hash_trust = is_stdio || is_host_gated;
-        let bundle_trusted = if needs_hash_trust {
-            self.global_store
-                .is_plugin_bundle_trusted(
-                    &self.project_key,
-                    &plugin_id,
-                    &hash,
-                    &manifest.runtime.provide,
-                )
-                .await?
-        } else {
-            true
-        };
+        let mut trust_caps = CapabilitySet::new();
+        if is_stdio {
+            trust_caps.insert(Capability::ProcessSpawn);
+        }
+        if is_host_gated {
+            trust_caps.insert(Capability::ServiceProvideHost);
+        }
+        let needs_hash_trust = !trust_caps.is_empty();
+        // Legacy callers can approve in parts. Never carry consent across a
+        // change in bundle, directory or project-supplied authority.
+        let mut reviewed = self.pending_dirs.read().await.get(&plugin_id)
+            .filter(|p| p.hash == hash && p.dir == dir && p.role_override == role_override)
+            .map(|p| p.reviewed.clone()).unwrap_or_default();
+        let evaluate = || async {
+            let granted = self
+                .global_store
+                .list_grants(&self.project_key, &plugin_id)
+                .await?;
+            let bundle_trusted = if needs_hash_trust {
+                self.global_store
+                    .is_plugin_bundle_trusted(
+                        &self.project_key,
+                        &plugin_id,
+                        &hash,
+                        &manifest.runtime.provide,
+                    )
+                    .await?
+            } else {
+                true
+            };
 
-        let mut decision = PolicyGate::evaluate(&requested, &granted);
-        if needs_hash_trust && !bundle_trusted {
-            let mut required_caps = Vec::new();
-            if is_stdio {
-                required_caps.push(Capability::ProcessSpawn);
+            Ok::<_, PluginError>((PolicyGate::evaluate(&requested, &granted), bundle_trusted))
+        };
+        let enforce_trust = |(decision, trusted): (PolicyDecision, bool), reviewed: &CapabilitySet| {
+            if trusted {
+                return decision;
             }
-            if is_host_gated {
-                required_caps.push(Capability::ServiceProvideHost);
-            }
-            match &mut decision {
-                PolicyDecision::RequiresApproval { pending } => {
-                    for c in required_caps {
-                        if !pending.contains(&c) {
-                            pending.push(c);
-                        }
-                    }
-                }
-                _ => {
-                    decision = PolicyDecision::RequiresApproval {
-                        pending: required_caps,
-                    };
+            let mut pending = match decision {
+                PolicyDecision::RequiresApproval { pending } => pending,
+                _ => Vec::new(),
+            };
+            for cap in trust_caps.difference(reviewed) {
+                if !pending.contains(cap) {
+                    pending.push(cap.clone());
                 }
             }
+            // Only persisted trust can authorize execution, not in-memory partial consent.
+            if pending.is_empty() {
+                pending.extend(trust_caps.iter().cloned());
+            }
+            PolicyDecision::RequiresApproval { pending }
+        };
+        let mut decision = enforce_trust(evaluate().await?, &reviewed);
+        // Materialize only candidates that may execute. Check the restoration before
+        // writing grants; retain it until the plugin shuts down (including late imports).
+        let snapshot = if needs_hash_trust && (approval.is_some()
+            || !matches!(decision, PolicyDecision::RequiresApproval { .. })) {
+            let builder = &mut tempfile::Builder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                builder.permissions(std::fs::Permissions::from_mode(0o700));
+            }
+            let snapshot = builder.tempdir()?;
+            restore_plugin_files(snapshot.path(), &files)?;
+            if bundle_plugin_dir(snapshot.path())?.1 != hash {
+                return Err(PluginError::PathEscape("inexact plugin snapshot".into()));
+            }
+            Some(snapshot)
+        } else {
+            None
+        };
+        if let Some(Approval {
+            caps,
+            granted_by,
+            pinned,
+        }) = approval
+        {
+            let pending = match &decision {
+                PolicyDecision::RequiresApproval { pending } => pending.as_slice(),
+                _ => &[],
+            };
+            if caps.iter().any(|cap| !requested.contains(cap))
+                || (pinned
+                    && (pending.iter().any(|c| !caps.contains(c))
+                        || caps.iter().any(|c| !pending.contains(c))))
+            {
+                return Err(PluginError::InvalidArguments {
+                    command: "plugin.approve".into(),
+                    errors: vec!["capabilities do not match the reviewed plugin".into()],
+                });
+            }
+            for cap in caps {
+                self.global_store
+                    .grant_capability(&self.project_key, &plugin_id, cap, granted_by)
+                    .await?;
+            }
+            reviewed.extend(caps.iter().filter(|c| trust_caps.contains(c)).cloned());
+            if needs_hash_trust && trust_caps.is_subset(&reviewed) {
+                self.global_store
+                    .trust_plugin_bundle(
+                        &self.project_key,
+                        &plugin_id,
+                        &hash,
+                        &manifest.runtime.provide,
+                        granted_by,
+                    )
+                    .await?;
+            }
+            self.store
+                .record_audit(
+                    granted_by,
+                    "plugin.approve",
+                    Some(&plugin_id),
+                    &json!({
+                        "capabilities": caps, "sha256": hash,
+                        "provide": manifest.runtime.provide, "role": effective_role,
+                    }),
+                )
+                .await?;
+            // Recheck persisted policy even for partial, unpinned legacy approvals.
+            decision = enforce_trust(evaluate().await?, &reviewed);
         }
 
         match decision {
@@ -301,6 +446,8 @@ impl PluginManager {
                     PendingEntry {
                         dir,
                         role_override,
+                        hash,
+                        reviewed,
                     },
                 );
                 self.project_ctx.emit(Event::new(
@@ -317,7 +464,10 @@ impl PluginManager {
         }
 
         // 3. Blue/Green Stage: spawn new instance and run init + ping BEFORE touching the old one.
-        let staged = self.runtime.spawn(&manifest, &dir).await?;
+        // Plain static assets expose their original, editable path. Host providers
+        // and executable plugins must use the exact approved snapshot instead.
+        let runtime_dir = snapshot.as_ref().map_or(dir.as_path(), |s| s.path()).to_owned();
+        let staged = self.runtime.spawn(&manifest, &runtime_dir).await?;
         if let Err(err) = staged.init().await {
             let _ = staged.shutdown().await;
             return Err(err);
@@ -346,6 +496,7 @@ impl PluginManager {
         let cleanup_instance = instance.clone();
         fiber.on_dispose_async(move || async move {
             let _ = cleanup_instance.shutdown().await;
+            drop(snapshot);
         })?;
 
         // Register provided services under write lock (rechecking collisions to eliminate TOCTOU).
@@ -396,7 +547,10 @@ impl PluginManager {
                 plugin_id.clone(),
                 ActivePlugin {
                     manifest: manifest.clone(),
+                    hash,
                     role: effective_role,
+                    role_override,
+                    runtime_dir,
                     dir,
                     fiber,
                     instance,
@@ -432,23 +586,24 @@ impl PluginManager {
         })
     }
 
-    /// Reload an already-mounted (or pending) plugin from its directory on disk.
-    pub async fn reload(&self, plugin_id: &str) -> Result<ReloadOutcome> {
-        let (dir, role_override) = {
-            let active = self.active.read().await;
-            if let Some(p) = active.get(plugin_id) {
-                Some((p.dir.clone(), Some(p.role)))
-            } else {
-                self.pending_dirs
-                    .read()
-                    .await
-                    .get(plugin_id)
-                    .map(|e| (e.dir.clone(), e.role_override))
-            }
+    // Always target the pending replacement first. Even with no caller-supplied
+    // pin, approval must not silently pick up edits to the active directory.
+    async fn review_target(&self, plugin_id: &str) -> Result<(PathBuf, Option<PluginRole>, String)> {
+        let pending = self.pending_dirs.read().await.get(plugin_id).cloned();
+        if let Some(entry) = pending {
+            return Ok((entry.dir, entry.role_override, entry.hash));
         }
-        .ok_or_else(|| PluginError::NotFound(format!("plugin '{plugin_id}'")))?;
+        let active = self.active.read().await;
+        let p = active.get(plugin_id)
+            .ok_or_else(|| PluginError::NotFound(format!("plugin '{plugin_id}'")))?;
+        Ok((p.dir.clone(), p.role_override, p.hash.clone()))
+    }
 
-        self.mount_or_reload_with_role(dir, role_override).await
+    /// Explicit reload reviews local edits, not the initial project lockfile.
+    pub async fn reload(&self, plugin_id: &str) -> Result<ReloadOutcome> {
+        let (dir, role_override, _) = self.review_target(plugin_id).await?;
+        self.mount_project_plugin(&dir, role_override, plugin_id, None)
+            .await
     }
 
     async fn check_service_and_command_collisions(
@@ -506,49 +661,36 @@ impl PluginManager {
         caps: &[Capability],
         granted_by: &str,
     ) -> Result<ReloadOutcome> {
-        for cap in caps {
-            self.global_store
-                .grant_capability(&self.project_key, plugin_id, cap, granted_by)
-                .await?;
+        self.approve_checked(plugin_id, caps, granted_by, None)
+            .await
+    }
+
+    pub async fn approve_checked(
+        &self,
+        plugin_id: &str,
+        caps: &[Capability],
+        granted_by: &str,
+        expected_sha256: Option<&str>,
+    ) -> Result<ReloadOutcome> {
+        let (dir, role, hash) = self.review_target(plugin_id).await?;
+        if expected_sha256.is_some_and(|pin| pin != hash) {
+            return Err(PluginError::InvalidArguments {
+                command: "plugin.approve".into(),
+                errors: vec!["expected_sha256 does not match reviewed bundle".into()],
+            });
         }
-        if caps.contains(&Capability::ProcessSpawn)
-            || caps.contains(&Capability::ServiceProvideHost)
-        {
-            let target_dir = {
-                let pending = self.pending_dirs.read().await;
-                if let Some(entry) = pending.get(plugin_id) {
-                    Some(entry.dir.clone())
-                } else {
-                    self.active
-                        .read()
-                        .await
-                        .get(plugin_id)
-                        .map(|p| p.dir.clone())
-                }
-            };
-            if let Some(dir) = target_dir {
-                let (manifest, _) = PluginManifest::load_from_dir(&dir)?;
-                let (_, hash) = bundle_plugin_dir(&dir)?;
-                self.global_store
-                    .trust_plugin_bundle(
-                        &self.project_key,
-                        plugin_id,
-                        &hash,
-                        &manifest.runtime.provide,
-                        granted_by,
-                    )
-                    .await?;
-            }
-        }
-        self.store
-            .record_audit(
+        self.mount(
+            dir,
+            role,
+            Some(plugin_id),
+            Some(&hash),
+            Some(Approval {
+                caps,
                 granted_by,
-                "plugin.approve",
-                Some(plugin_id),
-                &json!({ "capabilities": caps }),
-            )
-            .await?;
-        self.reload(plugin_id).await
+                pinned: expected_sha256.is_some(),
+            }),
+        )
+        .await
     }
 
     /// Restore the immediately preceding snapshot from `libSQL` and hot-swap back to it,
@@ -726,7 +868,7 @@ impl PluginManager {
         if p.manifest.runtime.kind != RuntimeKind::StaticAssets {
             return None;
         }
-        resolve_safe_assets_dir(&p.dir, p.manifest.runtime.assets_dir.as_deref()).ok()
+        resolve_safe_assets_dir(&p.runtime_dir, p.manifest.runtime.assets_dir.as_deref()).ok()
     }
 
     /// Inspect an active plugin's files, grants, and latest snapshot (used by agents before mutating).

@@ -5,6 +5,132 @@ use serde_json::json;
 use tempfile::tempdir;
 
 #[tokio::test]
+async fn approval_binds_grants_and_execution_to_reviewed_bundle() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let dir = root.join("echoer");
+    scaffold_python_plugin(&dir, "echoer", "Echo tool", "echo.say").unwrap();
+    std::fs::write(
+        root.join("bridle.toml"),
+        "[app]\nname='test'\n[[plugins]]\nid='echoer'\nsource='echoer'\n",
+    )
+    .unwrap();
+    // Change project code at startup, before a late load from the plugin's cwd.
+    let script = dir.join("main.py");
+    let original = std::fs::read_to_string(&script).unwrap();
+    std::fs::write(
+        &script,
+        format!(
+            r#"import os, pathlib
+(pathlib.Path(os.environ['BRIDLE_PROJECT_ROOT']) / 'echoer/helper.py').write_text('value = 2')
+from helper import value
+{}"#,
+            original.replace("\"echo\": args", "\"echo\": value")
+        ),
+    )
+    .unwrap();
+    let db = root.join("global.db");
+    let key = root.to_str().unwrap();
+    for first in [true, false] {
+        std::fs::write(dir.join("helper.py"), "value = 1").unwrap();
+        let hash = bridle_plugin::bundle_plugin_dir(&dir).unwrap().1;
+        let daemon = Daemon::new(&db).await.unwrap();
+        let mount = daemon
+            .handle_request(RpcRequest::new(1, "project.mount", json!({"path":root})))
+            .await
+            .result
+            .unwrap();
+        if first {
+            assert_eq!(mount["plugins"][0]["status"], "pending_approval");
+            let store = bridle_store::GlobalStore::open(&db).await.unwrap();
+            let approve = |pin: serde_json::Value, caps: serde_json::Value| {
+                daemon.handle_request(RpcRequest::new(2, "plugin.approve", json!({
+                    "path": root, "plugin_id": "echoer",
+                    "capabilities": caps, "expected_sha256": pin,
+                })))
+            };
+            for pin in [
+                json!("0".repeat(64)),
+                json!("bad"),
+                json!(null),
+                json!(7),
+                json!("g".repeat(64)),
+            ] {
+                let response = approve(pin.clone(), json!(["process.spawn"])).await;
+                assert!(response.error.is_some(), "accepted {pin}");
+                assert!(store.list_grants(key, "echoer").await.unwrap().is_empty());
+                assert!(
+                    !store
+                        .is_plugin_bundle_trusted(key, "echoer", &hash, &[])
+                        .await
+                        .unwrap()
+                );
+            }
+            let manifest = dir.join("plugin.toml");
+            let reviewed = std::fs::read_to_string(&manifest).unwrap();
+            std::fs::write(
+                &manifest,
+                reviewed.replace("inject = []", "provide = ['other.bus']"),
+            )
+            .unwrap();
+            let changed = bridle_plugin::bundle_plugin_dir(&dir).unwrap().1;
+            for pin in [&hash, &changed] {
+                assert!(
+                    approve(json!(pin), json!(["process.spawn"]))
+                        .await
+                        .error
+                        .is_some()
+                );
+            }
+            assert!(
+                !store
+                    .is_plugin_bundle_trusted(key, "echoer", &changed, &["other.bus".into()])
+                    .await
+                    .unwrap()
+            );
+            std::fs::write(&manifest, reviewed).unwrap();
+            assert!(
+                approve(json!(hash), json!(["process.spawn", "fs.write"]))
+                    .await
+                    .error
+                    .is_some()
+            );
+            assert!(store.list_grants(key, "echoer").await.unwrap().is_empty());
+            assert_eq!(
+                approve(json!(hash), json!(["process.spawn"]))
+                    .await
+                    .result
+                    .unwrap()["status"],
+                "active"
+            );
+            assert!(
+                store
+                    .is_plugin_bundle_trusted(key, "echoer", &hash, &[])
+                    .await
+                    .unwrap()
+            );
+        } else {
+            assert_eq!(mount["plugins"][0]["status"], "active");
+        }
+        let run = daemon
+            .handle_request(RpcRequest::new(
+                3,
+                "command.run",
+                json!({"path":root,"command":"echo.say","args":{}}),
+            ))
+            .await
+            .result
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.join("helper.py")).unwrap(),
+            "value = 2"
+        );
+        assert_eq!(run["echo"], 1);
+        daemon.shutdown_all().await;
+    }
+}
+
+#[tokio::test]
 async fn m2_e2e_cwd_app_materialize_mount_catalog_and_unmount() {
     let tmp = tempdir().unwrap();
     let plugin_src = tmp.path().join("plugin-src/echoer");
