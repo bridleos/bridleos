@@ -3,6 +3,7 @@
 
 pub mod author;
 pub mod bootstrap;
+pub mod distribution;
 pub mod error;
 pub mod manager;
 pub mod manifest;
@@ -16,6 +17,7 @@ pub use bootstrap::{
     BootstrapOptions, BootstrapReport, LOCKFILE_NAME, LockedPlugin, Lockfile, MaterializedPlugin,
     PLUGINS_DIR_NAME, bootstrap_app_template, default_plugin_cache_dir, materialize_plugins,
 };
+pub use distribution::resolve_surfaces;
 pub use error::{PluginError, Result};
 pub use manager::{
     CommandCatalogEntry, CompositeRuntime, MutationOutcome, PluginInspection, PluginManager,

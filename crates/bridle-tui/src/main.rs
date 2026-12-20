@@ -18,7 +18,7 @@ use ratatui::{Frame, Terminal};
 use serde_json::{Value, json};
 
 #[derive(Debug, Parser)]
-#[command(name = "bridle-tui", about = "Keyboard-driven TUI thin client for Bridle")]
+#[command(name = "bridle-tui", version, about = "Keyboard-driven TUI thin client for Bridle")]
 struct Args {
     /// Project directory to inspect and control.
     #[arg(long, default_value = ".")]

@@ -125,12 +125,14 @@ impl ProjectManifest {
 
     /// Configured default surface (`cli`, `tui`, `web`, `gui`).
     pub fn default_surface(&self) -> &str {
+        self.configured_surface().unwrap_or("cli")
+    }
+
+    pub fn configured_surface(&self) -> Option<&str> {
         if let Some(app) = &self.app {
-            &app.default_surface
-        } else if let Some(proj) = &self.project {
-            &proj.default_surface
+            app.default_surface.as_deref()
         } else {
-            "cli"
+            self.project.as_ref()?.default_surface.as_deref()
         }
     }
 }
@@ -140,8 +142,7 @@ pub struct AppMeta {
     pub name: String,
     #[serde(default = "default_version")]
     pub version: String,
-    #[serde(default = "default_surface")]
-    pub default_surface: String,
+    pub default_surface: Option<String>,
 }
 
 fn default_version() -> String {
@@ -225,12 +226,7 @@ fn default_loopback_bind() -> String {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProjectMeta {
     pub name: String,
-    #[serde(default = "default_surface")]
-    pub default_surface: String,
-}
-
-fn default_surface() -> String {
-    "cli".into()
+    pub default_surface: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
