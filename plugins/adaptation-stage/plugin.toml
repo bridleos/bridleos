@@ -1,0 +1,18 @@
+[plugin]
+id = "adaptation-stage"
+version = "0.1.0"
+description = "Local planner for a reusable performance preview"
+
+[runtime]
+kind = "rpc-stdio"
+entrypoint = "python3"
+args = ["-I", "main.py"]
+provide = ["adaptation.planner"]
+
+[capabilities]
+allow = ["command.register", "process.spawn"]
+
+[[commands]]
+name = "adaptation.plan"
+description = "Suggest a selection-relative preview control, or decline"
+input_schema = { type = "object", required = ["objective", "view", "actions"], properties = { objective = {type="string"}, view = {type="string"}, actions = {type="array", items={type="string"}} }, additionalProperties = false }

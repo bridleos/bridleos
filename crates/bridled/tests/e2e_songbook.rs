@@ -427,6 +427,170 @@ async fn revoke_during_callback() {
 }
 
 #[tokio::test]
+async fn reviewed_control() {
+    let s = Songbook::configured(false, "runner-cli", true).await;
+    let path = json!({"path":s.project});
+    assert_eq!(web(&s, "songbook.open", json!({})).await.0, 200);
+    let publish = |revision| json!({"client":"editor","revision":revision,"selection":"Dawn.txt","dirty":true,"draft":"Unpublished verse"});
+    let (_, initial) = web(&s, "context.publish", publish(0)).await;
+    let mut ask = json!({"path":s.project,"target":initial["result"],"objective":"Put a Stage preview button here so I can do that at rehearsal"});
+    for method in ["control.propose", "control.confirm", "control.decline"] {
+        assert_eq!(web(&s, method, ask.clone()).await.0, 403);
+    }
+    let propose = |args| call_daemon(&s.socket, "control.propose", args);
+    let confirm = |proposal| {
+        call_daemon(
+            &s.socket,
+            "control.confirm",
+            json!({"path":s.project,"proposal":proposal}),
+        )
+    };
+    let old = propose(ask.clone()).await.unwrap();
+    assert_eq!(old["diff"]["add"]["label"], "Stage preview");
+    assert!(!old.to_string().contains("Unpublished"));
+    let deny = json!({"path":s.project,"proposal":old});
+    call_daemon(&s.socket, "control.decline", deny)
+        .await
+        .unwrap();
+    assert!(confirm(old).await.is_err());
+    let old = propose(ask.clone()).await.unwrap();
+    let (_, edited) = web(&s, "context.publish", publish(1)).await;
+    assert!(confirm(old).await.is_err());
+    ask["target"] = edited["result"].clone();
+    let proposal = propose(ask.clone()).await.unwrap();
+    let mut tampered = proposal.clone();
+    tampered["diff"]["add"]["action"] = json!("process.start");
+    assert!(confirm(tampered).await.is_err());
+    assert!(
+        call_daemon(
+            &s.socket,
+            "control.confirm",
+            json!({"path":s.other,"proposal":proposal})
+        )
+        .await
+        .is_err()
+    );
+    let state = confirm(proposal.clone()).await.unwrap();
+    assert!(
+        call_daemon(&s.socket, "events.emit", json!({"topic":"control.changed"}))
+            .await
+            .is_err()
+    );
+    assert!(propose(json!({"path":s.project,"target":ask["target"],"objective":"Show me this chart in dark mode"})).await.unwrap().is_null());
+    assert_eq!(state["revision"], 1);
+    assert!(confirm(proposal).await.is_err());
+    assert_eq!(propose(ask.clone()).await.unwrap()["diff"], json!({}));
+    let click = json!({"client":"editor","revision":2,"control":1,"text":"Unpublished verse"});
+    let mut wrong = click.clone();
+    wrong["client"] = json!("other");
+    assert_ne!(web(&s, "song.preview", wrong).await.0, 200);
+    let (_, result) = web(&s, "song.preview", click.clone()).await;
+    assert!(
+        result["result"]["html"]
+            .as_str()
+            .unwrap()
+            .contains("#121216")
+    );
+    let undo = propose(json!({"path":s.project,"target":ask["target"],"undo":true}))
+        .await
+        .unwrap();
+    assert_eq!(confirm(undo).await.unwrap()["revision"], 2);
+    assert_ne!(web(&s, "song.preview", click).await.0, 200);
+    let events = call_daemon(&s.socket, "events.list", path)
+        .await
+        .unwrap()
+        .to_string();
+    assert!(events.contains("control.changed"));
+    assert!(!events.contains("Unpublished"));
+    std::fs::rename(
+        s.project.join("charts/Dawn.txt"),
+        s.project.join("charts/Moved.txt"),
+    )
+    .unwrap();
+    let (_, book) = web(&s, "songbook.open", json!({})).await;
+    assert_eq!(
+        book["result"]["saved"]["drafts"],
+        json!([["Dawn.txt", "Unpublished verse"]])
+    );
+    assert_eq!(web(&s,"context.publish",json!({"client":"editor","revision":book["result"]["revision"],"selection":"Moved.txt","dirty":false,"draft":null,"discard_missing":"Dawn.txt"})).await.0,200);
+    assert_eq!(
+        web(&s, "songbook.open", json!({})).await.1["result"]["saved"]["drafts"],
+        json!([])
+    );
+}
+
+#[tokio::test]
+async fn damaged_checkpoint_does_not_block_editor() {
+    let mut s = Songbook::configured(false, "runner-cli", true).await;
+    assert_eq!(web(&s, "songbook.open", json!({})).await.0, 200);
+    let publish = json!({"client":"editor","revision":0,"selection":"Dawn.txt","dirty":true,"draft":"private"});
+    assert_eq!(web(&s, "context.publish", publish.clone()).await.0, 200);
+    let dir = s.project.parent().unwrap().join("global.db.views");
+    let file = std::fs::read_dir(dir)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    std::fs::write(&file, b"broken").unwrap();
+    s.restart_without_planner().await;
+    assert_eq!(web(&s, "songbook.open", json!({})).await.0, 200);
+    let (status, ctx) = web(&s, "context.publish", publish).await;
+    assert_eq!(status, 200);
+    assert_eq!(ctx["result"]["recovery_failed"], true);
+    assert_eq!(
+        web(&s, "song.preview", json!({"revision":1,"text":"private"}))
+            .await
+            .0,
+        200
+    );
+    assert_eq!(std::fs::read(file).unwrap(), b"broken");
+}
+
+#[tokio::test]
+#[ignore = "build bridle-tui first; requires Node, Playwright and Chromium"]
+async fn browser_control_restart() {
+    let mut s = Songbook::configured(false, "runner-cli", true).await;
+    let tui = std::path::Path::new(env!("CARGO_BIN_EXE_bridled")).with_file_name("bridle-tui");
+    assert!(
+        tokio::process::Command::new("python3")
+            .args(["tests/support/control.py", "chat"])
+            .env("TUI", &tui)
+            .env("SOCKET", &s.socket)
+            .env("PROJECT", &s.project)
+            .env("HOME", s.project.parent().unwrap())
+            .status()
+            .await
+            .unwrap()
+            .success()
+    );
+    for phase in ["install", "undo"] {
+        if phase == "undo" {
+            s.restart_without_planner().await;
+        }
+        let status = tokio::process::Command::new("node")
+            .args(["tests/support/control.cjs", phase])
+            .env("SONGBOOK_URL", s.api["url"].as_str().unwrap())
+            .env("TUI", &tui)
+            .env("SOCKET", &s.socket)
+            .env("PROJECT", &s.project)
+            .env("HOME", s.project.parent().unwrap())
+            .status()
+            .await
+            .unwrap();
+        assert!(status.success(), "{phase}");
+        assert_eq!(
+            std::fs::read_to_string(s.project.join("charts/Dawn.txt")).unwrap(),
+            "[C]Morning"
+        );
+        assert_eq!(
+            std::fs::read_to_string(s.project.join("charts/Dusk.txt")).unwrap(),
+            "[G]Night"
+        );
+    }
+}
+
+#[tokio::test]
 async fn restricted_project_view() {
     let s = Songbook::start().await;
     assert!(

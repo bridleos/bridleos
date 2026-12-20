@@ -207,6 +207,31 @@ fn draw_ui(frame: &mut Frame, app: &AppState) {
                 ),
             )
         }
+        InputMode::Chat if app.chat.proposal.is_some() => {
+            let p = app.chat.proposal.as_ref().unwrap();
+            let target = &p["target"];
+            let (verb, button) = if let Some(b) = p["diff"].get("add") {
+                ("Add", b)
+            } else {
+                ("Remove", &p["diff"]["remove"])
+            };
+            (
+                "Review project view",
+                format!(
+                    "{} · layout r{}\nClient {} · {} r{}\n{verb} {} → {} ({}, current {})\nNew permissions: {} · /apply or /deny",
+                    target["view"],
+                    p["base"],
+                    target["client"],
+                    target["selection"],
+                    target["revision"],
+                    button["label"],
+                    button["action"],
+                    button["theme"],
+                    button["binding"].as_str().unwrap_or("?"),
+                    p["permissions"]
+                ),
+            )
+        }
         InputMode::Chat => (
             "Chat",
             app.chat

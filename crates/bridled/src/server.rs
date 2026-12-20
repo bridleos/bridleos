@@ -24,6 +24,7 @@ use tracing::{error, info, warn};
 
 mod bridge;
 mod claude;
+mod control;
 mod session;
 mod view;
 
@@ -121,6 +122,8 @@ struct MountedProject {
 
 /// Core state owned by `bridled`.
 pub struct Daemon {
+    view_db: PathBuf,
+    _temporary_views: Option<tempfile::TempDir>,
     root_ctx: Context,
     global_store: Arc<GlobalStore>,
     embedder: LocalHashEmbedder,
@@ -146,7 +149,7 @@ impl Daemon {
 
     pub async fn new(global_db_path: impl AsRef<Path>) -> Result<Arc<Self>, String> {
         let global_store = Arc::new(
-            GlobalStore::open(global_db_path)
+            GlobalStore::open(&global_db_path)
                 .await
                 .map_err(|e| e.to_string())?,
         );
@@ -157,6 +160,8 @@ impl Daemon {
         Ok(Arc::new(Self {
             root_ctx,
             global_store,
+            view_db: global_db_path.as_ref().canonicalize().map_err(|e| e.to_string())?,
+            _temporary_views: None,
             embedder: LocalHashEmbedder,
             router: ModelRouter::new(Arc::new(HybridClassifier::from_env())),
             lifecycle: session::Lifecycle::default(),
@@ -170,6 +175,7 @@ impl Daemon {
     }
 
     pub async fn new_in_memory() -> Result<Arc<Self>, String> {
+        let views = tempfile::tempdir().map_err(|e| e.to_string())?;
         let global_store = Arc::new(
             GlobalStore::open_in_memory()
                 .await
@@ -182,6 +188,8 @@ impl Daemon {
         Ok(Arc::new(Self {
             root_ctx,
             global_store,
+            view_db: views.path().join("test.db"),
+            _temporary_views: Some(views),
             embedder: LocalHashEmbedder,
             router: ModelRouter::new(Arc::new(HybridClassifier::offline_only())),
             lifecycle: session::Lifecycle::default(),
@@ -270,7 +278,8 @@ impl Daemon {
             "api.start" => self.handle_api_start(params).await,
             "api.stop" => self.handle_api_stop(params).await,
             "api.info" => self.handle_api_info(params).await,
-            "context.current" | "context.publish" | "songbook.open" | "song.preview" | "preview.pending" | "preview.applied" => {
+            "control.propose" | "control.confirm" | "control.decline" => self.control(method, params).await,
+            "control.current" | "context.current" | "context.publish" | "songbook.open" | "song.preview" | "preview.pending" | "preview.applied" => {
                 self.handle_view(method, params).await
             }
             "agent.start" => self.handle_agent_start(params).await,
@@ -1728,7 +1737,7 @@ impl Daemon {
             return Err((-32602, "event topic must not contain newlines".into()));
         }
         // Reserve kernel-owned topic prefixes so external callers cannot forge kernel events.
-        for reserved in ["plugin.", "command.", "daemon.", "agent."] {
+        for reserved in ["plugin.", "command.", "daemon.", "agent.", "control."] {
             if topic.starts_with(reserved) {
                 return Err((
                     -32602,
@@ -1773,7 +1782,7 @@ impl Daemon {
             return Err((-32000, "chart collection is editor-only".into()));
         }
         // Keep internal host/runner service commands off public `command.run`.
-        for internal_prefix in ["sandbox.", "budget.", "runner."] {
+        for internal_prefix in ["sandbox.", "budget.", "runner.", "adaptation."] {
             if command.starts_with(internal_prefix) {
                 return Err((
                     -32000,

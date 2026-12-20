@@ -9,6 +9,7 @@ pub struct Chat {
     pub turns: VecDeque<String>,
     pub draft: String,
     pub pending: Option<Value>,
+    pub proposal: Option<Value>,
     pub runs: Vec<(String, String)>,
     pub target: Option<String>,
     pub commands: Vec<String>,
@@ -16,6 +17,64 @@ pub struct Chat {
 }
 
 impl AppState {
+    async fn adapt(&mut self, socket: &Path) -> bridle_rpc::Result<bool> {
+        if self.chat.proposal.is_some() {
+            let method = match self.chat.draft.trim() {
+                "/apply" => "control.confirm",
+                "/deny" => "control.decline",
+                _ => {
+                    self.status_line = "Type /apply or /deny".into();
+                    return Ok(true);
+                }
+            };
+            let request = json!({"path":self.project_path,"proposal":self.chat.proposal});
+            let response = call_daemon(socket, method, request).await;
+            if response.is_ok() || matches!(response, Err(bridle_rpc::RpcError::Remote { .. })) {
+                self.chat.draft.clear();
+                self.chat.proposal = None;
+            }
+            response?;
+            if method == "control.decline" {
+                self.status_line = "Declined; nothing changed".into();
+            }
+            return Ok(true);
+        }
+        let path = json!({"path":self.project_path});
+        let undo = self.chat.draft.trim() == "/undo";
+        if !undo {
+            let services = call_daemon(socket, "service.list", path.clone()).await?;
+            if !services["services"]
+                .as_array()
+                .is_some_and(|list| list.iter().any(|s| s["service"] == "adaptation.planner"))
+            {
+                return Ok(false);
+            }
+        }
+        let target = call_daemon(socket, "context.current", path).await?;
+        if target.is_null() {
+            if !undo {
+                return Ok(false);
+            }
+            self.status_line = "Open a view and make a selection first".into();
+            return Ok(true);
+        }
+        let request = json!({"path":self.project_path,"target":target,"objective":self.chat.draft,"undo":undo});
+        let proposal = match call_daemon(socket, "control.propose", request).await {
+            Err(bridle_rpc::RpcError::Remote { code: -32041, .. }) if !undo => return Ok(false),
+            other => other?,
+        };
+        if proposal.is_null() {
+            return Ok(false);
+        }
+        self.chat.draft.clear();
+        if proposal["diff"] == json!({}) {
+            self.status_line = "View unchanged · no pending diff".into();
+        } else {
+            self.chat.proposal = Some(proposal);
+        }
+        Ok(true)
+    }
+
     async fn claude(&mut self, socket: &Path) -> bridle_rpc::Result<()> {
         if let Some(request) = self.chat.pending.as_ref() {
             let id = request["run_id"].as_str().unwrap_or_default();
@@ -64,11 +123,21 @@ impl AppState {
         if self.chat.draft.trim().is_empty() {
             return;
         }
-        if self.chat.pending.is_some() || self.chat.draft.starts_with("/claude ") {
+        if self.chat.pending.is_some()
+            || (self.chat.proposal.is_none() && self.chat.draft.starts_with("/claude "))
+        {
             if let Err(e) = self.claude(socket).await {
                 self.status_line = e.to_string();
             }
             return;
+        }
+        match self.adapt(socket).await {
+            Ok(true) => return,
+            Err(e) => {
+                self.status_line = e.to_string();
+                return;
+            }
+            Ok(false) => (),
         }
         let params = json!({"topic":"tui-chat.turn", "payload":{
             "project_path":self.project_path,"session":self.chat.session,"message":self.chat.draft
@@ -84,12 +153,25 @@ impl AppState {
             socket,
             "events.list",
             json!({"path":self.project_path,
-            "topic_prefix":"tui-chat.turn", "after_seq":self.chat.cursor}),
+            "after_seq":self.chat.cursor}),
         )
         .await?;
         for event in page["events"].as_array().into_iter().flatten() {
             self.chat.cursor = event["seq"].as_u64().unwrap_or(self.chat.cursor);
             let turn = &event["payload"];
+            if event["topic"] == "control.changed"
+                && event["project_path"] == self.project_path
+                && turn["session"] == self.chat.session
+            {
+                self.status_line = match turn["layout"]["button"]["label"].as_str() {
+                    Some(label) => format!("Installed {label} · /undo"),
+                    None => "Restored previous view".into(),
+                };
+                self.chat.turns.push_back(self.status_line.clone());
+                if self.chat.turns.len() > 100 {
+                    self.chat.turns.pop_front();
+                }
+            }
             if event["topic"] == "tui-chat.turn"
                 && event["project_path"] == self.project_path
                 && turn["session"] == self.chat.session

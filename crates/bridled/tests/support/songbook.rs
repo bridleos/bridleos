@@ -28,10 +28,18 @@ impl Songbook {
     }
 
     pub async fn with_provider(with_runner: bool, provider: &str) -> Self {
+        Self::configured(with_runner, provider, false).await
+    }
+
+    pub async fn configured(with_runner: bool, provider: &str, persistent: bool) -> Self {
         let seconds = if provider == "runner-cli" { 10 } else { 90 };
         let tmp = tempfile::tempdir().unwrap();
         let socket = tmp.path().join("daemon.sock");
-        let daemon = Daemon::new_in_memory().await.unwrap();
+        let daemon = if persistent {
+            Daemon::new(tmp.path().join("global.db")).await.unwrap()
+        } else {
+            Daemon::new_in_memory().await.unwrap()
+        };
         let sock = socket.clone();
         let server = tokio::spawn(async move { serve(daemon, sock).await.unwrap() });
         for _ in 0..100 {
@@ -82,6 +90,19 @@ source = "{0}/songbook-web"
                 ),
             )
             .unwrap();
+            if persistent && path == &project {
+                use std::io::Write;
+                let mut file = fs::OpenOptions::new()
+                    .append(true)
+                    .open(path.join("bridle.toml"))
+                    .unwrap();
+                writeln!(
+                    file,
+                    "[[plugins]]\nid = \"adaptation-stage\"\nsource = \"{}/adaptation-stage\"",
+                    plugins.display()
+                )
+                .unwrap();
+            }
             if with_runner && path == &project {
                 use std::io::Write;
                 let mut file = fs::OpenOptions::new()
@@ -166,6 +187,10 @@ source="{0}/skills-music""#,
             .unwrap();
             assert_eq!(res["status"], "active");
         }
+        if persistent {
+            let res = call_daemon(&socket,"plugin.approve",json!({"path":project,"plugin_id":"adaptation-stage","capabilities":["process.spawn"]})).await.unwrap();
+            assert_eq!(res["status"], "active");
+        }
         if with_runner {
             for (id, caps) in [
                 (
@@ -201,5 +226,39 @@ source="{0}/skills-music""#,
             server,
             _tmp: tmp,
         }
+    }
+
+    pub async fn restart_without_planner(&mut self) {
+        call_daemon(&self.socket, "daemon.shutdown", json!({}))
+            .await
+            .unwrap();
+        (&mut self.server).await.unwrap();
+        let file = self.project.join("bridle.toml");
+        let config = fs::read_to_string(&file).unwrap();
+        fs::write(
+            file,
+            config.replace(
+                "id = \"adaptation-stage\"",
+                "id = \"adaptation-stage\"\nenabled = false",
+            ),
+        )
+        .unwrap();
+        let daemon = Daemon::new(self._tmp.path().join("global.db"))
+            .await
+            .unwrap();
+        let socket = self.socket.clone();
+        self.server = tokio::spawn(async move { serve(daemon, socket).await.unwrap() });
+        for _ in 0..100 {
+            if self.socket.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let args = json!({"path":self.project});
+        let mount = call_daemon(&self.socket, "project.mount", args.clone())
+            .await
+            .unwrap();
+        assert!(!mount.to_string().contains("adaptation-stage"));
+        self.api = call_daemon(&self.socket, "api.start", args).await.unwrap();
     }
 }

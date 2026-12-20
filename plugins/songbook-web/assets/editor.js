@@ -18,8 +18,24 @@ async function rpc(method, params = {}) {
 }
 
 async function openEditor() {
-  let {charts, revision} = await rpc('songbook.open');
+  let {charts, revision, layout, saved} = await rpc('songbook.open');
   const names = Object.keys(charts).sort();
+  for (const [name, text] of saved.drafts) {
+    if (names.includes(name)) continue;
+    const details = document.createElement('details');
+    const summary = document.createElement('summary');
+    summary.textContent = `Recovered draft · missing chart: ${name}`;
+    const copy = document.createElement('pre');
+    copy.textContent = text;
+    const remove = document.createElement('button');
+    remove.textContent = 'Discard missing chart draft';
+    remove.disabled = !names.length;
+    remove.onclick = () => {
+      if (confirm(`Discard recovery copy of ${name}?`)) update({name, details});
+    };
+    details.append(summary, copy, remove);
+    document.body.append(details);
+  }
   if (!names.length) throw new Error('Add .txt files to charts/ and reload.');
   for (const name of names) {
     charts[name] = charts[name].replace(/\r\n?/g, '\n');
@@ -28,13 +44,41 @@ async function openEditor() {
   // Namespace the tab by gateway incarnation, not just the reusable port.
   const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(token));
   const key = 'songbook:' + new Uint8Array(digest).join('.');
-  const saved = JSON.parse(sessionStorage.getItem(key) || '{}');
+  // Retain only the selection in browser storage; loopback ports are reused.
+  const backup = JSON.parse(sessionStorage.getItem(key) || '{}');
+  if (backup.revision === revision) saved.selection = backup.selection;
   const drafts = new Map((saved.drafts ?? []).filter(([name]) => names.includes(name)));
   if (names.includes(saved.selection)) chart.value = saved.selection;
   let generation = 0;
   let publishing = Promise.resolve();
   let timer;
   let rendered = -1;
+  const slot = document.createElement('span');
+  document.querySelector('header').append(slot);
+  function install(next) {
+    layout = next;
+    slot.replaceChildren();
+    if (!next.button) return;
+    const button = document.createElement('button');
+    button.textContent = next.button.label;
+    button.disabled = generation !== rendered;
+    button.onclick = async () => {
+      const local = generation;
+      button.disabled = true;
+      try {
+        const result = await rpc('song.preview', {client, revision, control: next.revision, text: source.value});
+        if (local === generation && result.revision === revision && layout === next) {
+          preview.srcdoc = result.html;
+        }
+      } catch {
+        if (local === generation) status.textContent = 'Preview changed or unavailable. Reload to reconnect.';
+      } finally {
+        if (local === generation) button.disabled = false;
+      }
+    };
+    slot.append(button);
+  }
+  install(layout);
 
   // Poll only after this generation's automatic preview has finished. A
   // pending edit must not be rendered under the previous host revision.
@@ -45,6 +89,9 @@ async function openEditor() {
     let delay = 300;
     try {
       if (local !== rendered) return;
+      const next = await rpc('control.current', {client, revision});
+      if (local !== generation) return;
+      if (next.revision !== layout.revision) install(next);
       const pending = await rpc('preview.pending', {client, revision});
       if (!pending || local !== generation || revision !== pending.revision) return;
       const target = {client, revision, ticket: pending.ticket};
@@ -62,7 +109,9 @@ async function openEditor() {
     }
   }
 
-  function update() {
+  const latest = new Map();
+  const failed = new Set();
+  function update(missing, typing = false) {
     const selection = chart.value;
     const text = source.value;
     const dirty = text !== charts[selection];
@@ -70,35 +119,50 @@ async function openEditor() {
     else drafts.delete(selection);
     discard.disabled = !dirty;
     const local = ++generation;
+    latest.set(selection, local);
+    if (slot.firstChild) slot.firstChild.disabled = true;
     clearTimeout(timer);
     preview.removeAttribute('srcdoc');
     let label = dirty ? 'Unsaved draft' : 'Original';
     try {
-      sessionStorage.setItem(key, JSON.stringify({selection, drafts: [...drafts]}));
+      sessionStorage.setItem(key, JSON.stringify({selection, revision}));
     } catch {
-      label = 'Draft storage full. Copy your work before leaving';
+      label = 'Tab storage full. Check draft recovery before leaving';
     }
     status.textContent = label;
+    // Coalesce typing per chart, never dropping the final edit on a switch.
     // Serialize compare-and-swap updates, but never queue edits behind rendering.
     publishing = publishing.then(async () => {
-      if (local !== generation) return;
-      const context = await rpc('context.publish', {client, selection, dirty, revision});
+      if (typing) {
+        if (latest.get(selection) !== local) return;
+        await new Promise(resolve => setTimeout(resolve, 100));
+        if (latest.get(selection) !== local) return;
+      }
+      const context = await rpc('context.publish', {client, selection, dirty, revision,
+        draft:dirty ? text : null, discard_missing: missing?.name});
       revision = context.revision;
+      if (context.recovery_failed) failed.add(selection);
+      else {
+        failed.delete(selection);
+        missing?.details.remove();
+      }
       if (local !== generation) return;
-      status.textContent = `${label} · r${revision}`;
+      status.textContent = failed.size ? 'Not backed up. Copy edits before leaving.' : `${label} · r${revision}`;
       timer = setTimeout(async () => {
         try {
           const result = await rpc('song.preview', {revision, text});
           if (local === generation && result.revision === revision) {
             preview.srcdoc = result.html;
             rendered = local;
+            if (slot.firstChild) slot.firstChild.disabled = false;
           }
         } catch {
           if (local === generation) status.textContent = 'Preview unavailable. Check size (64 KiB) or reload.';
         }
       }, 150);
     }).catch(() => {
-      if (local === generation) status.textContent = 'View out of sync. Reload to reconnect.';
+      failed.add(selection);
+      if (local === generation) status.textContent = 'View out of sync. Copy edits, then reload to reconnect.';
     });
   }
 
@@ -107,7 +171,7 @@ async function openEditor() {
     update();
   }
   chart.onchange = select;
-  source.oninput = update;
+  source.oninput = () => update(null, true);
   discard.onclick = () => {
     if (confirm('Discard this chart’s unsaved changes?')) {
       drafts.delete(chart.value);
