@@ -1,6 +1,6 @@
 # tui-chat
 
-`bridleos --surface tui-chat` opens the terminal client. Ordinary messages get deterministic offline echoes. Turns use the daemon's bounded session event history, not permanent storage. Ctrl-C detaches. Esc opens the inspector; `i` returns to chat.
+`bridleos --surface tui-chat` opens the terminal client. When approved, the local [Songbook planner](../songbook-web/README.md) receives ordinary chat requests and can propose a Stage preview button. Review the change before typing `/apply` or `/deny`. Use `/undo` to review removal. Unhandled chat falls back to an offline echo. Turns use the daemon's bounded session event history, not permanent storage. Ctrl-C detaches. Esc opens the inspector; `i` returns to chat.
 
 With [Claude Code](../agent-claude-code/README.md) explicitly installed and approved, `/claude Show this chart in dark mode` requests a one-time Songbook preview. Review the disclosure prompt and type `/send RUN-ID` or `/deny`. This is a recorded agent run, not an offline chat turn.
 

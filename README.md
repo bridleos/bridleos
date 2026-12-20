@@ -50,9 +50,11 @@ Use `bridleos --safe disable ID` to skip a broken client, `--safe restore` to pr
 
 ### Using both interfaces
 
-The [terminal client](plugins/tui-chat) shares session messages and run status. Replies are local test echoes, not agent actions. Press Ctrl-P for commands, Esc for inspection, or Ctrl-C to detach. Try `layout preview sidebar` in the palette, then `layout apply` or `layout discard`.
+The [terminal client](plugins/tui-chat) shares session messages and run status. Press Ctrl-P for commands, Esc for inspection, or Ctrl-C to detach. Try `layout preview sidebar` in the palette, then `layout apply` or `layout discard`.
 
-For a [songbook](plugins/songbook-web), configure the web assets, renderer and gateway as described there. Omit `default_surface` to get both clients on a graphical desktop. The editor previews unsaved text and keeps drafts through a tab reload on the same gateway. It does not write chart files. Copy edits before closing the tab or stopping the gateway.
+In a fresh music project with `charts/*.txt`, run `bridleos` in a graphical desktop terminal. Choose `stage`, review the [local plugin bundle](plugins/adaptation-planner) and type `yes` only if you trust it. Open a chart in the [Songbook editor](plugins/songbook-web) and type **Put a Stage preview button here so I can do that at rehearsal** in chat. Review the proposed change and type `/apply` or `/deny`.
+
+The button previews the selected chart in dark mode, including unsaved edits. It works offline after restart. Use `/undo` then `/apply` to remove it. The editor keeps local plaintext recovery copies, not changes to your chart files. Wait for the draft revision before closing. The local planner handles this specific request without a model. [Claude Code](plugins/agent-claude-code) is optional and asks separately before sending a request.
 
 ## Contributing
 
