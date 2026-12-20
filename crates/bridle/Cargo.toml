@@ -18,7 +18,8 @@ bridle-plugin.workspace = true
 bridle-rpc.workspace = true
 bridle-surface.workspace = true
 clap.workspace = true
-rustix = { version = "1", features = ["termios"] }
+libc = "0.2"
+rustix = { version = "1", features = ["termios", "process"] }
 serde_json.workspace = true
 tokio.workspace = true
 

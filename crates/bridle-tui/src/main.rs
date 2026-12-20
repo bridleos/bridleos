@@ -1,4 +1,5 @@
 mod chat;
+mod layout;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -35,6 +36,9 @@ struct Args {
     /// Expected session when handed a terminal by the launcher.
     #[arg(long)]
     session: Option<String>,
+    /// Use the launcher's private readiness socket on fd 2.
+    #[arg(long, hide = true)]
+    handoff: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,6 +51,7 @@ enum InputMode {
 
 #[derive(Debug, Clone)]
 struct AppState {
+    layout: layout::Presentation,
     chat: chat::Chat,
     project_path: String,
     uptime_secs: u64,
@@ -62,6 +67,7 @@ struct AppState {
 impl AppState {
     fn new(project_path: String) -> Self {
         Self {
+            layout: layout::Presentation::default(),
             chat: chat::Chat::default(),
             project_path,
             uptime_secs: 0,
@@ -119,10 +125,17 @@ fn draw_ui(frame: &mut Frame, app: &AppState) {
         .constraints([Constraint::Percentage(34), Constraint::Percentage(66)])
         .split(chunks[1]);
 
+    let sidebar = app.layout.sidebar();
+    let columns = Layout::vertical([Constraint::Min(3), Constraint::Length(5)]).split(if sidebar {
+        body[0]
+    } else {
+        body[1]
+    });
+    let content = if sidebar { body[1] } else { columns[0] };
     let left = Layout::default()
         .direction(Direction::Vertical)
         .constraints([Constraint::Percentage(65), Constraint::Percentage(35)])
-        .split(body[0]);
+        .split(if sidebar { columns[0] } else { body[0] });
 
     let plugin_items: Vec<ListItem> = if app.plugins.is_empty() {
         vec![ListItem::new("(no active plugins)")]
@@ -165,7 +178,7 @@ fn draw_ui(frame: &mut Frame, app: &AppState) {
         List::new(proc_items).block(Block::default().borders(Borders::ALL).title("Processes"));
     frame.render_widget(procs_widget, left[1]);
 
-    let right = Layout::vertical([Constraint::Min(3), Constraint::Length(5)]).split(body[1]);
+    let right = [content, columns[1]];
     let progress = app
         .chat
         .runs
@@ -173,7 +186,11 @@ fn draw_ui(frame: &mut Frame, app: &AppState) {
         .map(|(id, status)| ListItem::new(format!("{status}  {id}")))
         .collect::<Vec<_>>();
     frame.render_widget(
-        List::new(progress).block(Block::bordered().title("Run progress")),
+        List::new(progress).block(Block::bordered().title(if sidebar {
+            "Sidebar · Run progress"
+        } else {
+            "Run progress"
+        })),
         right[1],
     );
     let (title, text) = match app.mode {
@@ -330,6 +347,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     app.sync_chat(&socket).await?;
     refresh_state(&socket, &mut app).await;
+    match layout::Presentation::load() {
+        Ok(layout) => app.layout = layout,
+        Err(e) => app.status_line = format!("Using default layout: {e}"),
+    }
 
     enable_raw_mode()?;
     let mut stdout = io::stdout();
@@ -337,7 +358,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
-    let run_res = run_loop(&mut terminal, &socket, &mut app).await;
+    let run_res = async {
+        if args.handoff {
+            use std::io::{Read, Write};
+            use std::os::fd::AsFd;
+            terminal.draw(|f| draw_ui(f, &app))?;
+            let mut channel =
+                std::os::unix::net::UnixStream::from(io::stderr().as_fd().try_clone_to_owned()?);
+            channel.set_read_timeout(Some(Duration::from_secs(3)))?;
+            writeln!(channel, "READY {}", app.chat.session)?;
+            let mut reply = [0; 3];
+            channel.read_exact(&mut reply)?;
+            if reply != *b"GO\n" {
+                return Err("handoff declined".into());
+            }
+        }
+        run_loop(&mut terminal, &socket, &mut app).await
+    }
+    .await;
 
     disable_raw_mode()?;
     execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
@@ -475,6 +513,12 @@ async fn run_loop(
                                 let mut parts = text.trim().splitn(2, ' ');
                                 let cmd = parts.next().unwrap_or("");
                                 match cmd {
+                                    "layout" => {
+                                        app.status_line =
+                                            app.layout.command(parts.next().unwrap_or("").trim());
+                                        app.mode = InputMode::Chat;
+                                        continue;
+                                    }
                                     "cancel" => {
                                         app.cancel(socket, parts.next().map(str::trim)).await;
                                         app.mode = InputMode::Chat;
@@ -544,6 +588,34 @@ async fn run_loop(
 mod tests {
     use super::*;
     use ratatui::backend::TestBackend;
+
+    #[test]
+    fn progress_moves_without_moving_the_transcript_or_losing_draft() {
+        let mut terminal = Terminal::new(TestBackend::new(100, 28)).unwrap();
+        let mut app = AppState::new("songs".into());
+        app.chat.runs.push(("test-run".into(), "running".into()));
+        app.chat.draft = "draft".into();
+        app.chat.turns.push_back("transcript".into());
+        for (action, sidebar) in [
+            ("inspect", false),
+            ("preview sidebar", true),
+            ("discard", false),
+        ] {
+            app.layout.command(action);
+            terminal.draw(|f| draw_ui(f, &app)).unwrap();
+            let text: String = terminal
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(|c| c.symbol())
+                .collect();
+            let column = |word: &str| text[..text.find(word).unwrap()].chars().count() % 100;
+            assert_eq!(column("test-run") < 34, sidebar);
+            assert!(column("transcript") >= 34);
+            assert!(text.contains("draft"));
+        }
+    }
 
     #[test]
     fn newest_reply_and_draft_tail_survive_wrapping() {

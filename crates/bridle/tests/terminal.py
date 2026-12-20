@@ -1,9 +1,11 @@
 """Linux integration test. Keep the slave open to check the actual termios after exit."""
 import json
+import fcntl
 import os
 from pathlib import Path
 import pty
 import select
+import shutil
 import signal
 import subprocess as sp
 import sys
@@ -29,18 +31,23 @@ def call(*args):
     return json.loads(result.stdout)
 
 
+def controlling_terminal():
+    os.setsid()
+    fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+
+
 class Client:
-    def __init__(self):
+    def __init__(self, binary=cli):
         self.master, self.slave = pty.openpty()
         termios.tcsetwinsize(self.slave, (38, 144))
         self.before = termios.tcgetattr(self.slave)
-        self.process = sp.Popen([cli], stdin=self.slave, stdout=self.slave,
-                                stderr=self.slave, start_new_session=True)
+        self.process = sp.Popen([binary], stdin=self.slave, stdout=self.slave,
+                                stderr=self.slave, preexec_fn=controlling_terminal)
         clients.append(self)
         self.data = b''
 
     def expect(self, text):
-        end = time.monotonic() + 5
+        end = time.monotonic() + 8
         while text.encode() not in self.data:
             if time.monotonic() > end or self.process.poll() is not None:
                 raise AssertionError((text, self.data[-500:]))
@@ -50,6 +57,12 @@ class Client:
 
     def send(self, keys):
         os.write(self.master, keys.encode())
+
+    def layout(self, action, expected):
+        self.send('\x10')
+        self.expect('Palette')
+        self.send('layout ' + action + '\r')
+        self.expect(expected)
 
     def close(self, crash=False):
         assert not termios.tcgetattr(self.slave)[3] & termios.ICANON
@@ -128,6 +141,105 @@ try:
     third = Client()
     third.expect(session)
     third.close(crash='launcher')
+    layout = root/'config/bridle/tui-chat.json'
+    fourth = Client()
+    fourth.expect(session)
+    fourth.send('unfinished')
+    fourth.layout('inspect', 'saved')
+    fourth.layout('preview sidebar', 'Sidebar')
+    assert not layout.exists()
+    stale = Client()
+    stale.expect(session)
+    stale.send('keptdraft')
+    stale.layout('preview sidebar', 'Sidebar')
+    fourth.layout('apply', 'Appl')
+    assert json.loads(layout.read_text())['progress'] == 'sidebar'
+    stale.layout('apply', 'changed')
+    stale.layout('reload', 'Rel')
+    stale.send('\r')
+    stale.expect('keptdraft')
+    stale.close()
+    assert json.loads(layout.read_text())['revision'] == 1
+    fourth.send('\r')
+    fourth.expect('unfinished')
+    fourth.close()
+    # Stage replacements in a private install, never in the build directory.
+    install = root/'bin'
+    install.mkdir()
+    install.chmod(0o700)
+    for name in ['bridleos', 'bridle-tui']:
+        shutil.copy2(cli.with_name(name), install/name)
+    manifest = json.loads((plugins/'tui-chat/surface.json').read_text())
+    candidate = install/'bridle-alternate'
+    manifest['executable'] = candidate.name
+    (install/'tui-chat.surface.json').write_text(json.dumps(manifest))
+    (install/'tui-chat.surface.json').chmod(0o600)
+    before = layout.read_bytes()
+    probe = f'''#!/bin/sh
+if [ "$1" = --version ]; then echo "bridle-alternate {manifest['version']}"; exit; fi
+'''
+    candidate.write_text(probe + 'stty raw -echo; sleep 30 & echo $! > descendant; wait\n')
+    candidate.chmod(0o700)
+    failed = Client(install/'bridleos')
+    failed.expect('fallback')
+    failed.expect(session)
+    failed.expect('Sidebar')
+    descendant = Path('/proc')/Path('descendant').read_text().strip()/'stat'
+    try:
+        assert not descendant.exists() or descendant.read_text().split()[2] == 'Z'
+    finally:
+        if descendant.exists() and descendant.read_text().split()[2] != 'Z':
+            os.kill(int(descendant.parent.name), signal.SIGKILL)
+    failed.close()
+    failure = call('--safe')['failures']['tui-chat']
+    assert 'timed out' in failure, failure
+    assert layout.read_bytes() == before
+    candidate.chmod(0o722)
+    unsafe = Client(install/'bridleos')
+    unsafe.expect('untrusted')
+    unsafe.expect('Sidebar')
+    unsafe.close()
+    candidate.chmod(0o700)
+    candidate.write_text(probe + 'echo READY wrong-session-that-does-not-match-the-project >&2; exit 0\n')
+    bad = Client(install/'bridleos')
+    bad.expect('fallback')
+    bad.expect('Sidebar')
+    bad.close()
+    failure = call('--safe')['failures']['tui-chat']
+    assert 'invalid surface readiness' in failure, failure
+    candidate.write_text(probe + '''exec python3 - "$@" <<'PY'
+import os, sys
+session = sys.argv[sys.argv.index('--session') + 1]
+os.write(2, f'READY {session}\\n'.encode())
+assert os.read(2, 3) == b'GO\\n'
+os.write(2, b'z' * 1000000)
+sys.exit(17)
+PY
+''')
+    crashed = Client(install/'bridleos')
+    crashed.expect('fallback')
+    crashed.expect('Sidebar')
+    crashed.close()
+    failure = call('--safe')['failures']['tui-chat']
+    assert '17' in failure, failure
+    candidate.write_text(probe + 'echo alternate-started; exec "${0%/*}/bridle-tui" "$@"\n')
+    replacement = Client(install/'bridleos')
+    replacement.expect('alternate-started')
+    replacement.expect(session)
+    replacement.expect('unfinished')
+    replacement.expect('Sidebar')
+    replacement.close()
+    assert call('--safe')['failures']['tui-chat'] == failure
+    assert layout.read_bytes() == before
+    fifth = Client()
+    fifth.expect('Sidebar')
+    fifth.layout('undo', 'Restored')
+    fifth.close()
+    assert json.loads(layout.read_text())['progress'] == 'bottom'
+    sixth = Client()
+    sixth.expect('progress')
+    sixth.layout('inspect', 'saved')
+    sixth.close()
 finally:
     for client in clients:
         if client.process.poll() is None:

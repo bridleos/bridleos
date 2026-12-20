@@ -108,10 +108,91 @@ fn surface(data: &str) -> Result<std::path::PathBuf> {
 }
 
 async fn terminal_client(socket: &Path, path: &Path, session: &str) -> Result<()> {
+    // Replacement is deferred until launch: never evict a live, possibly dirty view.
+    // The installer controls this directory, not project or personal settings.
+    let installed = env::current_exe()?.with_file_name("tui-chat.surface.json");
+    if installed.symlink_metadata().is_ok() {
+        let candidate = async {
+            use std::os::unix::fs::MetadataExt;
+            let trusted = |file: &Path| -> Result<()> {
+                let meta = file.symlink_metadata()?;
+                if !meta.is_file()
+                    || meta.mode() & 0o022 != 0
+                    || meta.uid() != installed.parent().unwrap().metadata()?.uid()
+                {
+                    return Err("untrusted surface installation".into());
+                }
+                Ok(())
+            };
+            let dir = installed.parent().unwrap().metadata()?;
+            if dir.mode() & 0o022 != 0 || dir.uid() != env::current_exe()?.metadata()?.uid() {
+                return Err("writable surface installation".into());
+            }
+            trusted(&installed)?;
+            let binary = surface(&std::fs::read_to_string(&installed)?)?;
+            if binary == surface(include_str!("../../../plugins/tui-chat/surface.json"))? {
+                return Err("replacement must not overwrite fallback".into());
+            }
+            trusted(&binary)?;
+            run_terminal(&binary, socket, path, session, true).await
+        }
+        .await;
+        match candidate {
+            Ok(()) => return Ok(()),
+            Err(e)
+                if e.downcast_ref::<io::Error>()
+                    .is_some_and(|e| e.kind() == io::ErrorKind::Interrupted) =>
+            {
+                return Err(e);
+            }
+            Err(e) => eprintln!(
+                "{}; launching fallback",
+                recovery::failure("tui-chat", &e.to_string())
+            ),
+        }
+    }
     let binary = surface(include_str!("../../../plugins/tui-chat/surface.json"))?;
+    run_terminal(&binary, socket, path, session, false).await
+}
+
+// Child wrappers may fork. Transfer foreground ownership to the entire group
+// and reclaim it before restoring termios or launching another client.
+struct Foreground(rustix::process::Pid, Option<rustix::process::Pid>);
+
+impl Drop for Foreground {
+    fn drop(&mut self) {
+        use rustix::process::{Signal, kill_process_group};
+        let _ = kill_process_group(self.0, Signal::KILL);
+        if let Some(original) = self.1 {
+            // SAFETY: only this thread changes its mask, with no await in between.
+            // A background tcsetpgrp otherwise stops the launcher with SIGTTOU.
+            unsafe {
+                let mut mask: libc::sigset_t = std::mem::zeroed();
+                let mut old: libc::sigset_t = std::mem::zeroed();
+                libc::sigemptyset(&mut mask);
+                libc::sigaddset(&mut mask, libc::SIGTTOU);
+                if libc::pthread_sigmask(libc::SIG_BLOCK, &mask, &mut old) == 0 {
+                    let _ = rustix::termios::tcsetpgrp(io::stdin(), original);
+                    libc::pthread_sigmask(libc::SIG_SETMASK, &old, std::ptr::null_mut());
+                }
+            }
+        }
+    }
+}
+
+async fn run_terminal(
+    binary: &Path,
+    socket: &Path,
+    path: &Path,
+    session: &str,
+    replacement: bool,
+) -> Result<()> {
+    use std::os::fd::OwnedFd;
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let version = tokio::time::timeout(
         std::time::Duration::from_secs(3),
-        tokio::process::Command::new(&binary)
+        tokio::process::Command::new(binary)
             .arg("--version")
             .kill_on_drop(true)
             .stdin(std::process::Stdio::null())
@@ -133,7 +214,18 @@ async fn terminal_client(socket: &Path, path: &Path, session: &str) -> Result<()
     let mut interrupt = signal(SignalKind::interrupt())?;
     let mut hangup = signal(SignalKind::hangup())?;
     let _lease = TerminalLease(rustix::termios::tcgetattr(io::stdin())?);
-    let mut child = tokio::process::Command::new(binary)
+    let mut cmd = tokio::process::Command::new(binary);
+    let mut channel = if replacement {
+        let (parent, child) = std::os::unix::net::UnixStream::pair()?;
+        parent.set_nonblocking(true)?;
+        cmd.process_group(0)
+            .arg("--handoff")
+            .stderr(OwnedFd::from(child));
+        Some(tokio::net::UnixStream::from_std(parent)?)
+    } else {
+        None
+    };
+    let mut child = cmd
         .arg("--socket")
         .arg(socket)
         .arg("--project")
@@ -142,12 +234,55 @@ async fn terminal_client(socket: &Path, path: &Path, session: &str) -> Result<()
         .arg(session)
         .kill_on_drop(true)
         .spawn()?;
-    let status = tokio::select! {
-        result = child.wait() => result?,
+    drop(cmd);
+    let _foreground = if replacement {
+        use rustix::process::{Pid, Signal, kill_process_group};
+        let group =
+            Pid::from_raw(child.id().ok_or("missing terminal pid")? as i32).ok_or("invalid pid")?;
+        let guard = Foreground(group, rustix::termios::tcgetpgrp(io::stdin()).ok());
+        if guard.1.is_some() {
+            rustix::termios::tcsetpgrp(io::stdin(), group)?;
+            // It may have attempted a terminal read between spawn and tcsetpgrp.
+            let _ = kill_process_group(group, Signal::CONT);
+        }
+        Some(guard)
+    } else {
+        None
+    };
+    let supervise = async {
+        if let Some(pipe) = &mut channel {
+            tokio::time::timeout(Duration::from_secs(3), async {
+                let expected = format!("READY {session}\n");
+                let mut bytes = vec![0; expected.len()];
+                pipe.read_exact(&mut bytes).await?;
+                if bytes != expected.as_bytes() {
+                    return Err(io::Error::other("invalid surface readiness"));
+                }
+                pipe.write_all(b"GO\n").await
+            })
+            .await
+            .map_err(|_| {
+                io::Error::new(io::ErrorKind::TimedOut, "surface readiness timed out")
+            })??;
+            // fd 2 is reserved, but stray diagnostics must not block the UI.
+            let mut sink = tokio::io::sink();
+            tokio::select! {
+                result=child.wait()=>return result,
+                _=tokio::io::copy(pipe,&mut sink)=>{}
+            }
+        }
+        child.wait().await
+    };
+    let result = tokio::select! {
+        result = supervise => result,
         _ = async {tokio::select! {
             _ = terminate.recv()=>{}, _ = interrupt.recv()=>{}, _ = hangup.recv()=>{}
-        }} => {child.kill().await?;return Err("terminal interrupted".into());}
+        }} => Err(io::Error::new(io::ErrorKind::Interrupted,"terminal interrupted")),
     };
+    if result.is_err() {
+        let _ = child.kill().await;
+    }
+    let status = result?;
     if !status.success() {
         return Err(status.to_string().into());
     }

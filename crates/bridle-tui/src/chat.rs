@@ -83,7 +83,20 @@ impl AppState {
             .first()
             .filter(|(_, s)| s == "running")
             .map(|(id, _)| id.clone());
-        self.chat.commands = vec!["cancel".into(), "refresh".into(), "inspect".into()];
+        self.chat.commands = [
+            "cancel",
+            "refresh",
+            "inspect",
+            "layout inspect",
+            "layout reload",
+            "layout preview sidebar",
+            "layout preview bottom",
+            "layout apply",
+            "layout discard",
+            "layout undo",
+        ]
+        .map(str::to_owned)
+        .to_vec();
         match call_daemon(socket, "command.list", json!({"path":self.project_path})).await {
             Ok(list) => self.chat.commands.extend(
                 list["commands"]
