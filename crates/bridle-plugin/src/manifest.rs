@@ -359,6 +359,14 @@ impl PluginManifest {
     /// Perform static manifest checks (plugin ID slug, runtime consistency, fail-closed schemas).
     pub fn validate_static(&self) -> Result<()> {
         validate_plugin_id(&self.plugin.id)?;
+        if self.runtime.kind == RuntimeKind::McpStdio
+            && self.runtime.provide.iter().any(|s| s == "mcp.server")
+        {
+            return Err(PluginError::InvalidManifest {
+                plugin_id: self.plugin.id.clone(),
+                reason: "an MCP import cannot provide the MCP exporter".into(),
+            });
+        }
         match self.runtime.kind {
             RuntimeKind::RpcStdio | RuntimeKind::McpStdio => {
                 if self.runtime.entrypoint.trim().is_empty() {
@@ -380,6 +388,12 @@ impl PluginManifest {
             RuntimeKind::Wasm => {}
         }
         for cmd in &self.commands {
+            if cmd.name.starts_with("mcp:") {
+                return Err(PluginError::InvalidManifest {
+                    plugin_id: self.plugin.id.clone(),
+                    reason: "mcp: is reserved for discovered tools".into(),
+                });
+            }
             if let Some(schema) = &cmd.input_schema
                 && let Err(errs) = validate_schema_definition(schema)
             {

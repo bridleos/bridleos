@@ -1,0 +1,9 @@
+[plugin]
+id = "mcp-client"
+version = "0.1.0"
+description = "Import a local example MCP server through Bridle's stdio client"
+
+[runtime]
+kind = "mcp-stdio"
+entrypoint = "python3"
+args = ["-I", "example.py"]

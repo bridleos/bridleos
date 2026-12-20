@@ -59,6 +59,17 @@ fn check_schema_at(path: &str, schema: &Value, errors: &mut Vec<String>) {
         if !SUPPORTED_KEYWORDS.contains(&key.as_str()) {
             errors.push(format!("{path}: unsupported JSON Schema keyword '{key}'"));
         }
+        let v = &obj[key];
+        let valid = match key.as_str() {
+            "required" => v.as_array().is_some_and(|a| a.iter().all(Value::is_string)),
+            "enum" => v.as_array().is_some_and(|a| !a.is_empty()),
+            "minimum" | "maximum" => v.is_number(),
+            "minLength" | "maxLength" | "minItems" | "maxItems" => v.is_u64(),
+            _ => true,
+        };
+        if !valid {
+            errors.push(format!("{path}: invalid constraint '{key}'"));
+        }
     }
 
     if let Some(type_spec) = obj.get("type") {

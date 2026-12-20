@@ -15,7 +15,7 @@ use tracing::{info, warn};
 use crate::author::{ValidationReport, validate_plugin_dir};
 use crate::error::{PluginError, Result};
 use crate::manifest::{
-    CommandSpec, PluginManifest, RuntimeKind, bundle_plugin_dir, resolve_safe_assets_dir,
+    PluginManifest, RuntimeKind, bundle_plugin_dir, resolve_safe_assets_dir,
     restore_plugin_files, validate_relative_bundle_path,
 };
 use crate::mcp::McpStdioRuntime;
@@ -127,6 +127,8 @@ pub enum ReloadOutcome {
 }
 
 struct ActivePlugin {
+    // Serialize MCP authorization with dispatch, not with unrelated plugins.
+    mcp_queue: Option<Arc<tokio::sync::Mutex<()>>>,
     manifest: PluginManifest,
     hash: String,
     role: PluginRole,
@@ -135,6 +137,12 @@ struct ActivePlugin {
     dir: PathBuf,
     fiber: Context,
     instance: Arc<Box<dyn PluginInstance>>,
+}
+
+impl ActivePlugin {
+    fn available(&self) -> bool {
+        self.fiber.state() == bridle_core::FiberState::Active && !self.instance.retired()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -266,7 +274,7 @@ impl PluginManager {
             .ok_or_else(|| PluginError::NotFound("plugin.toml".into()))?;
         let raw_toml = String::from_utf8(crate::manifest::snapshot_bytes(encoded)?.1)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        let manifest = PluginManifest::parse_str(&raw_toml)?;
+        let mut manifest = PluginManifest::parse_str(&raw_toml)?;
         let plugin_id = manifest.plugin.id.clone();
         if let Some(id) = expected_id
             && id != plugin_id
@@ -284,7 +292,7 @@ impl PluginManager {
 
         // 1. Check required `inject` services (kernel context OR active plugin providers).
         {
-            let services = self.provided_services.read().await;
+            let services = self.live_services().await;
             for dep in &manifest.runtime.inject {
                 if !self.project_ctx.has_service(dep) && !services.contains_key(dep) {
                     return Err(PluginError::Core(bridle_core::KernelError::MissingService(
@@ -477,6 +485,23 @@ impl PluginManager {
             return Err(err);
         }
 
+        // Explicit commands are a legacy allowlist, never expand it via discovery.
+        let mcp_queue = (manifest.runtime.kind == RuntimeKind::McpStdio)
+            .then(|| Arc::new(tokio::sync::Mutex::new(())));
+        if mcp_queue.is_some() && manifest.commands.is_empty() {
+            manifest.commands = match crate::mcp::import_tools(&*staged, &plugin_id, &requested).await {
+                Ok(tools) => tools,
+                Err(err) => {
+                    let _ = staged.shutdown().await;
+                    return Err(err);
+                }
+            };
+        } else if mcp_queue.is_some() {
+            for spec in &mut manifest.commands {
+                spec.required_capabilities = requested.iter().cloned().collect();
+            }
+        }
+
         // 4. Snapshot the validated plugin bundle into libSQL for instant rollback.
         let snapshot_id = self
             .store
@@ -546,6 +571,7 @@ impl PluginManager {
             active.insert(
                 plugin_id.clone(),
                 ActivePlugin {
+                    mcp_queue,
                     manifest: manifest.clone(),
                     hash,
                     role: effective_role,
@@ -721,16 +747,26 @@ impl PluginManager {
     /// Execute a command exposed by any currently active plugin, validating arguments
     /// against `CommandSpec::input_schema` and verifying `required_capabilities` before dispatch.
     pub async fn call_command(&self, command: &str, args: Value) -> Result<Value> {
-        let (plugin_id, spec, instance): (String, CommandSpec, Arc<Box<dyn PluginInstance>>) = {
+        self.dispatch(None, command, args).await
+    }
+
+    async fn dispatch(&self, provider: Option<FiberId>, command: &str, args: Value) -> Result<Value> {
+        let (plugin_id, spec, instance, queue) = {
             let active = self.active.read().await;
             active
                 .values()
+                .filter(|p| provider.is_none_or(|id| id == p.fiber.id()))
                 .find_map(|p| {
                     p.manifest
                         .commands
                         .iter()
                         .find(|c| c.name == command)
-                        .map(|c| (p.manifest.plugin.id.clone(), c.clone(), p.instance.clone()))
+                        .map(|c| (
+                            p.manifest.plugin.id.clone(),
+                            c.clone(),
+                            p.instance.clone(),
+                            p.mcp_queue.clone(),
+                        ))
                 })
                 .ok_or_else(|| PluginError::NotFound(format!("command '{command}'")))?
         };
@@ -745,6 +781,10 @@ impl PluginManager {
             });
         }
 
+        let _permit = match &queue {
+            Some(lock) => Some(lock.lock().await),
+            None => None,
+        };
         // 2. Verify any Tier 2 command-level required capabilities are granted in GlobalStore.
         if !spec.required_capabilities.is_empty() {
             let granted = self
@@ -761,7 +801,31 @@ impl PluginManager {
             }
         }
 
-        instance.call_command(command, args).await
+        // Don't let a command queued behind another call outlive its generation.
+        let current = || async {
+            self.active.read().await.get(&plugin_id).is_some_and(|p| {
+                Arc::ptr_eq(&p.instance, &instance) && p.available()
+            })
+        };
+        if !current().await {
+            return Err(PluginError::NotFound(format!("command '{command}'")));
+        }
+        let Some(remote) = command.strip_prefix(&format!("mcp:{plugin_id}:")) else {
+            return instance.call_command(command, args).await;
+        };
+        let result = instance.call_command(remote, args).await?;
+        if !current().await {
+            return Err(PluginError::Protocol {
+                plugin_id,
+                message: "MCP provider retired during call; effects may have occurred".into(),
+            });
+        }
+        if result["isError"] != true && let Some(schema) = &spec.output_schema {
+            validate_json_schema(schema, &result["structuredContent"]).map_err(|errors| {
+                PluginError::Protocol { plugin_id, message: errors.join("; ") }
+            })?;
+        }
+        Ok(result)
     }
 
     /// Execute a command directly on the active plugin providing `service_name`
@@ -772,11 +836,11 @@ impl PluginManager {
         command: &str,
         args: Value,
     ) -> Result<Value> {
-        let provider_id = {
-            let services = self.provided_services.read().await;
+        let provider = {
+            let services = self.live_services().await;
             services
                 .get(service_name)
-                .map(|rec| rec.plugin_id.clone())
+                .map(|rec| rec.fiber_id)
                 .ok_or_else(|| {
                     PluginError::Core(bridle_core::KernelError::MissingService(
                         service_name.to_string(),
@@ -784,35 +848,7 @@ impl PluginManager {
                 })?
         };
 
-        let (spec, instance): (CommandSpec, Arc<Box<dyn PluginInstance>>) = {
-            let active = self.active.read().await;
-            let p = active
-                .get(&provider_id)
-                .ok_or_else(|| PluginError::NotFound(format!("active plugin '{provider_id}'")))?;
-            let spec = p
-                .manifest
-                .commands
-                .iter()
-                .find(|c| c.name == command)
-                .cloned()
-                .ok_or_else(|| {
-                    PluginError::NotFound(format!(
-                        "command '{command}' on service '{service_name}' (plugin '{provider_id}')"
-                    ))
-                })?;
-            (spec, p.instance.clone())
-        };
-
-        if let Some(schema) = &spec.input_schema
-            && let Err(errors) = validate_json_schema(schema, &args)
-        {
-            return Err(PluginError::InvalidArguments {
-                command: command.to_string(),
-                errors,
-            });
-        }
-
-        instance.call_command(command, args).await
+        self.dispatch(Some(provider), command, args).await
     }
 
     /// List currently active plugin IDs and versions.
@@ -821,15 +857,31 @@ impl PluginManager {
             .read()
             .await
             .values()
+            .filter(|p| p.available())
             .map(|p| (p.manifest.plugin.id.clone(), p.manifest.plugin.version.clone()))
             .collect()
     }
 
     /// List all commands exposed by active plugins with their JSON Schemas and required capabilities.
     pub async fn list_commands(&self) -> Vec<CommandCatalogEntry> {
+        self.catalog(false).await
+    }
+
+    /// Candidates only; exporters must still enforce their own run allowlist.
+    /// Exclude all MCP origins, including manually declared legacy commands.
+    pub async fn mcp_export_candidates(&self) -> Vec<CommandCatalogEntry> {
+        self.catalog(true).await
+    }
+
+    async fn catalog(&self, exporting: bool) -> Vec<CommandCatalogEntry> {
         let active = self.active.read().await;
         let mut out = Vec::new();
         for p in active.values() {
+            if !p.available()
+                || (exporting && p.manifest.runtime.kind == RuntimeKind::McpStdio)
+            {
+                continue;
+            }
             for c in &p.manifest.commands {
                 out.push(CommandCatalogEntry {
                     plugin_id: p.manifest.plugin.id.clone(),
@@ -845,9 +897,21 @@ impl PluginManager {
         out
     }
 
+    // Retain failed generations for inspection/reload, not for injection.
+    async fn live_services(&self) -> HashMap<String, ProvidedServiceRecord> {
+        let mut services = self.provided_services.read().await.clone();
+        let active = self.active.read().await;
+        services.retain(|_, rec| {
+            active.get(&rec.plugin_id).is_some_and(|p| {
+                p.fiber.id() == rec.fiber_id && p.available()
+            })
+        });
+        services
+    }
+
     /// List all services currently provided by active plugins in this project context.
     pub async fn list_services(&self) -> Vec<ServiceCatalogEntry> {
-        let services = self.provided_services.read().await;
+        let services = self.live_services().await;
         let mut out: Vec<ServiceCatalogEntry> = services
             .iter()
             .map(|(service, rec)| ServiceCatalogEntry {
@@ -971,7 +1035,7 @@ impl PluginManager {
 
         // Verify `inject` dependencies BEFORE writing live files.
         {
-            let services = self.provided_services.read().await;
+            let services = self.live_services().await;
             for dep in &staged_manifest.runtime.inject {
                 if !self.project_ctx.has_service(dep) && !services.contains_key(dep) {
                     return Err(PluginError::Core(bridle_core::KernelError::MissingService(

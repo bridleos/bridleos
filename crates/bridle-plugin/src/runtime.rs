@@ -19,6 +19,15 @@ use crate::manifest::{PluginManifest, RuntimeKind, resolve_safe_assets_dir};
 /// A running plugin instance managed by the kernel.
 #[async_trait]
 pub trait PluginInstance: Send + Sync {
+    /// A retired transport remains inspectable for reload, but is not callable.
+    fn retired(&self) -> bool {
+        false
+    }
+
+    /// Raw remote names; the manager owns namespacing and grants.
+    async fn discover_tools(&self) -> Result<Vec<crate::CommandSpec>> {
+        Ok(Vec::new())
+    }
     async fn init(&self) -> Result<()>;
     async fn ping(&self) -> Result<()>;
     async fn call_command(&self, command: &str, args: Value) -> Result<Value>;
