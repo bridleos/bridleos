@@ -58,6 +58,10 @@ The button previews the selected chart in dark mode, including unsaved edits. It
 
 Ask **Can you transpose chords?** in chat or run `bridleos tool transpose` to [review a local tool](plugins/tool-transpose). The Linux verifier needs Bubblewrap and Python 3. Chat cannot grant executable trust.
 
+### Local learning and privacy
+
+BridleOS records project activity locally by default, including which actions succeeded and which changes you accepted or undid. These observations do not grant permissions. The [local learning guide](plugins/learning-local) explains how to inspect, correct, pause or delete them through the daemon. Deleting learning history leaves operational records, exported files and editor recovery copies intact.
+
 ## Contributing
 
 See [CONTRIBUTING.md](CONTRIBUTING.md). Licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.
