@@ -60,6 +60,8 @@ Ask **Can you transpose chords?** in chat or run `bridleos tool transpose` to [r
 
 ### Local learning and privacy
 
+If you repeatedly request a dark preview across sessions, the terminal may suggest adding the button. Type `/reflect` to review the change. `/deny` remembers your decision across restarts. `/reconsider` clears that decision without installing anything.
+
 BridleOS records project activity locally by default, including which actions succeeded and which changes you accepted or undid. These observations do not grant permissions. The [local learning guide](plugins/learning-local) explains how to inspect, correct, pause or delete them through the daemon. Deleting learning history leaves operational records, exported files and editor recovery copies intact.
 
 ## Contributing
