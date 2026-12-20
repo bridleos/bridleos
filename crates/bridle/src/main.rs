@@ -1,5 +1,8 @@
+mod catalog;
 mod init;
 mod launch;
+#[path = "../../../plugins/adaptation-planner/planner.rs"]
+mod planner;
 mod recovery;
 
 use std::path::{Path, PathBuf};
@@ -560,8 +563,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             no_mount,
         } => {
             std::fs::create_dir_all(&path)?;
-            let (detected, manifest_path) =
-                init::init_project_dir(&path, name.as_deref(), profile.as_deref())?;
+            let mode = if no_mount {
+                init::Mode::FilesOnly
+            } else {
+                ensure_daemon_running(&socket, cli.no_autostart).await?;
+                init::Mode::Init
+            };
+            let setup = init::init_project_dir(&path, name.as_deref(), profile.as_deref(), mode)?;
+            let detected = setup.profile;
+            let manifest_path = setup.manifest.clone();
             if no_mount {
                 print_json(&json!({
                     "profile": detected.as_str(),
@@ -569,13 +579,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     "mounted": false,
                 }));
             } else {
-                ensure_daemon_running(&socket, cli.no_autostart).await?;
-                let res = call_daemon(
-                    &socket,
-                    "project.mount",
-                    json!({ "path": resolve_path(&path) }),
-                )
-                .await?;
+                let path = path.canonicalize()?;
+                let res = match setup.activate(&socket, &path).await? {
+                    Some(mounted) => mounted,
+                    None => call_daemon(&socket, "project.mount", json!({ "path": path })).await?,
+                };
                 print_json(&json!({
                     "profile": detected.as_str(),
                     "manifest": manifest_path.display().to_string(),

@@ -22,6 +22,4 @@ libc = "0.2"
 rustix = { version = "1", features = ["termios", "process"] }
 serde_json.workspace = true
 tokio.workspace = true
-
-[dev-dependencies]
 tempfile.workspace = true

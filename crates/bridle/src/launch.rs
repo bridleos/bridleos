@@ -20,6 +20,15 @@ pub async fn run(
 ) -> Result<()> {
     let path = env::current_dir()?;
     let terminal = io::stdin().is_terminal() && io::stdout().is_terminal();
+    let first_use = terminal
+        && !headless
+        && invocation.is_none()
+        && ProjectManifest::find_in_dir(&path).is_none();
+    if first_use {
+        ensure_daemon_running(socket, no_autostart).await?;
+        let setup = crate::init::init_project_dir(&path, None, None, crate::init::Mode::Bare)?;
+        setup.activate(socket, &path).await?;
+    }
     let display = ["DISPLAY", "WAYLAND_DISPLAY"]
         .iter()
         .any(|k| env::var_os(k).is_some_and(|s| !s.is_empty()));
@@ -50,7 +59,9 @@ pub async fn run(
     if tui && !terminal {
         return Err("tui-chat requires a terminal; use --headless".into());
     }
-    ensure_daemon_running(socket, no_autostart).await?;
+    if !first_use {
+        ensure_daemon_running(socket, no_autostart).await?;
+    }
     let attachment = call_daemon(socket, "project.attach", json!({"path":path})).await?;
     if clients.iter().any(|id| id == "cli") {
         print_json(&attachment);
