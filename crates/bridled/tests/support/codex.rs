@@ -60,6 +60,29 @@ pub async fn preview(routed: bool) {
             .await
             .unwrap();
         if result["status"] != "running" {
+            #[cfg(test)]
+            if let Ok(case) = std::env::var("BRIDLE_TEST_CORE_CASE") {
+                assert!(routed);
+                let expected = match case.as_str() {
+                    "protocol" => "codex_callback",
+                    // Core gives no specific classification for this HTML error.
+                    "reject" => "codex_provider",
+                    "model_not_found" => "codex_model_not_found",
+                    "invalid_prompt" => "codex_invalid_prompt",
+                    _ => panic!("unknown fixture case"),
+                };
+                assert_eq!(result["status"], "provider_blocked");
+                assert_eq!(result["error"], expected);
+                assert_eq!(result["verification"], json!([]));
+                let trace = call_daemon(&s.socket, "agent.events", run).await.unwrap();
+                assert!(!trace.to_string().contains("PRIVATE_CANARY"));
+                assert!(!result.to_string().contains("PRIVATE_CANARY"));
+                assert!(trace["events"].as_array().unwrap().iter().any(|e| e["kind"]
+                    == "run.finished"
+                    && e["payload"]["error"] == result["error"]));
+                child.kill().await.unwrap();
+                return;
+            }
             assert_eq!(result["status"], "completed", "{result}");
             assert_eq!(
                 result["verification"],

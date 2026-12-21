@@ -243,6 +243,7 @@ async fn bounded(
     lease: &Lease,
     limit: u64,
     input: Option<&str>,
+    codex_core: bool,
 ) -> Result<Vec<u8>, Failure> {
     let mut rx = lease.cancel.clone();
     if !lease.live() {
@@ -272,7 +273,32 @@ async fn bounded(
         if bytes.len() as u64 > limit {
             return Err(LIMIT);
         }
-        if !child.wait().await.map_err(|_| POLICY)?.success() {
+        let status = child.wait().await.map_err(|_| POLICY)?;
+        if !status.success() {
+            if codex_core {
+                // Mirror the standalone helper's Failure enum. No child text enters history.
+                let code = match status.code() {
+                    Some(40) => "codex_callback",
+                    Some(41) => "codex_bad_request",
+                    Some(42) => "codex_auth",
+                    Some(43) => "codex_transport",
+                    Some(44) => "codex_limit",
+                    Some(45) => "codex_provider",
+                    Some(46) => "codex_setup",
+                    Some(47) => "codex_bridge",
+                    Some(48) => "codex_thread",
+                    Some(49) => "codex_turn",
+                    Some(50) => "codex_unexpected_event",
+                    Some(51) => "codex_incomplete",
+                    Some(52) => "codex_refresh_required",
+                    Some(53) => "codex_shutdown",
+                    Some(54) => "codex_invalid_prompt",
+                    Some(55) => "codex_model_not_found",
+                    Some(56) => "codex_http_400",
+                    _ => "codex_process",
+                };
+                return Err(("provider_blocked", code));
+            }
             return Err(if input.is_some() {
                 ("provider_blocked", "provider request failed")
             } else {
@@ -346,7 +372,7 @@ async fn authenticate(home: &Path, lease: &Lease) -> Result<(), Failure> {
     let tmp = tempfile::tempdir().map_err(|_| POLICY)?;
     let mut cmd = native(home, tmp.path())?;
     cmd.args([CLI, "auth", "status"]);
-    let bytes = bounded(cmd, lease, 8192, None).await?;
+    let bytes = bounded(cmd, lease, 8192, None, false).await?;
     let auth: Value = serde_json::from_slice(&bytes).map_err(|_| AUTH)?;
     if auth["loggedIn"] != true
         || auth["authMethod"] != "claude.ai"
@@ -496,7 +522,8 @@ async fn execute(
                     "-S",
                     "-c",
                     include_str!("../../tests/support/core_fixture.py"),
-                ]);
+                ])
+                .arg(std::env::var("BRIDLE_TEST_CORE_CASE").unwrap_or_default());
         } else {
             cmd.args([
                 "/usr/bin/python3",
@@ -530,7 +557,13 @@ async fn execute(
     }
     let input = format!("User objective: {objective}");
     let mut proof = PreviewProof::default();
-    let running = bounded(cmd, lease, limit, Some(&input));
+    let running = bounded(
+        cmd,
+        lease,
+        limit,
+        Some(&input),
+        provider.id == CODEX.id && _core.is_some(),
+    );
     tokio::pin!(running);
     let bytes = tokio::select! {
         r=&mut running=>r?,
@@ -690,6 +723,37 @@ mod tests {
         );
     }
     #[tokio::test]
+    async fn diagnostic_exit_codes_are_scoped_and_ignore_output() {
+        let (_tx, rx) = watch::channel(false);
+        let lease = Lease {
+            run: String::new(),
+            cancel: rx,
+            deadline: Instant::now() + Duration::from_secs(5),
+        };
+        for (core, status, expected) in [
+            (true, "41", "codex_bad_request"),
+            (true, "42", "codex_auth"),
+            (true, "43", "codex_transport"),
+            (true, "54", "codex_invalid_prompt"),
+            (true, "55", "codex_model_not_found"),
+            (true, "56", "codex_http_400"),
+            (true, "101", "codex_process"),
+            (false, "42", "provider request failed"),
+        ] {
+            let mut cmd = Command::new("/usr/bin/sh");
+            cmd.args([
+                "-c",
+                "printf PRIVATE_CANARY; printf PRIVATE_CANARY >&2; exit \"$1\"",
+                "fixture",
+                status,
+            ]);
+            assert_eq!(
+                bounded(cmd, &lease, 1024, Some(""), core).await,
+                Err(("provider_blocked", expected))
+            );
+        }
+    }
+    #[tokio::test]
     async fn missing_auth() {
         let home = tempfile::tempdir().unwrap();
         let (_tx, rx) = watch::channel(false);
@@ -724,7 +788,7 @@ mod tests {
                 "-c",
                 "(sleep 1; touch /out/leaked) & touch /out/ready; wait",
             ]);
-            let task = tokio::spawn(async move { bounded(cmd, &lease, 1024, None).await });
+            let task = tokio::spawn(async move { bounded(cmd, &lease, 1024, None, false).await });
             for _ in 0..40 {
                 if tmp.path().join("ready").exists() {
                     break;

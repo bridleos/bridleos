@@ -34,3 +34,15 @@ BRIDLE_LIVE_CODEX=synthetic-songbook NODE_PATH=$(mise where npm:playwright)/node
 ```
 
 Cargo offline mode does not block provider traffic. The live path has not been verified with a real account.
+
+## Diagnosing `provider_blocked`
+
+With a matching updated daemon and pinned helper, `agent.result.error` and the `run.finished` event carry a fixed code for a nonzero helper exit. The daemon discards stderr and never copies a provider message into these codes. Rebuild and review the helper before changing the pin. Codes identify the observed stage, not whether OpenAI received or billed a request.
+
+- `codex_auth` / `codex_refresh_required`: login unavailable or rejected / renewal needed. Check the native client separately.
+- `codex_setup`, `codex_bridge`, `codex_thread`: startup configuration, local MCP handshake or thread startup failed.
+- `codex_transport`, `codex_bad_request`, `codex_invalid_prompt`, `codex_model_not_found`, `codex_http_400`, `codex_limit`: Core reported a connection/stream failure, rejected request/settings, invalid prompt/content policy, missing model, HTTP 400 transport error, or rate/usage limit. `codex_provider` includes unclassified Core errors (including generic HTTP 400 bodies); no text matching is attempted.
+- `codex_turn`, `codex_unexpected_event`, `codex_callback`, `codex_incomplete`, `codex_shutdown`: turn I/O, unsupported event, rejected or failed tool call, missing calls, or teardown failure. Check the editor before assuming no effect.
+- `codex_process`: unrecognized exit, including older helpers or sandbox failure. Check the executable and sandbox locally.
+
+The offline script tests the successful preview, a rejected callback, an unclassified HTTP error, `model_not_found`, and `invalid_prompt`. It does not retry a live run.
