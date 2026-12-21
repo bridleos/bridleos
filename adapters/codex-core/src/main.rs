@@ -164,6 +164,7 @@ async fn run() -> Result<()> {
         Feature::CodexHooks,
         Feature::ShellTool,
         Feature::StandaloneWebSearch,
+        Feature::UnboundedConnectionRetries,
     ] {
         cfg.features.disable(feature)?;
     }
@@ -300,6 +301,7 @@ async fn turn(thread: &CodexThread, bridge: &mut Bridge, prompt: String) -> Resu
             | EventMsg::Warning(_)
             | EventMsg::DeprecationNotice(_) => (),
             EventMsg::Error(error) => bail!(classify(error.codex_error_info.as_ref())),
+            EventMsg::StreamError(error) => bail!(classify(error.codex_error_info.as_ref())),
             _ => bail!(Failure::UnexpectedEvent),
         }
     }
