@@ -4,6 +4,7 @@ mod launch;
 #[path = "../../../plugins/adaptation-planner/planner.rs"]
 mod planner;
 mod recovery;
+mod sync;
 #[cfg(target_os = "linux")]
 mod tool;
 

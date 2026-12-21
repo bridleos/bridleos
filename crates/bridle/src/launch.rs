@@ -63,6 +63,13 @@ pub async fn run(
         ensure_daemon_running(socket, no_autostart).await?;
     }
     let attachment = call_daemon(socket, "project.attach", json!({"path":path})).await?;
+    if terminal
+        && !headless
+        && let Ok((manifest, manifest_path)) = ProjectManifest::load_from_dir(&path)
+        && let Err(e) = crate::sync::sync_workspace(&path, &manifest, &manifest_path)
+    {
+        eprintln!("could not sync BridleOS agent docs: {e}");
+    }
     if clients.iter().any(|id| id == "cli") {
         print_json(&attachment);
     }

@@ -309,7 +309,7 @@ fn draw_ui(frame: &mut Frame, app: &AppState) {
                     .join("\n")
             ),
         ),
-        _ => ("Output / Memory", app.output.clone()),
+        _ => ("Runtime Dashboard", app.output.clone()),
     };
     let mut output_widget = Paragraph::new(text)
         .wrap(Wrap { trim: false })
@@ -345,12 +345,14 @@ fn draw_ui(frame: &mut Frame, app: &AppState) {
     } else {
         0
     };
+    let footer_title = match app.mode {
+        InputMode::Normal => "Runtime Dashboard · [i] chat · Ctrl-P palette · Ctrl-C detach",
+        _ => "Enter send · Esc inspect · Ctrl-P palette · Ctrl-C detach",
+    };
     let footer = Paragraph::new(footer_text)
         .scroll((0, offset))
         .style(footer_style)
-        .block(
-            Block::bordered().title("Enter send · Esc inspect · Ctrl-P palette · Ctrl-C detach"),
-        );
+        .block(Block::bordered().title(footer_title));
     frame.render_widget(footer, chunks[2]);
 }
 
@@ -361,6 +363,39 @@ async fn call_daemon(socket: &Path, method: &str, params: Value) -> bridle_rpc::
     )
     .await
     .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "RPC timed out; outcome unknown"))?
+}
+
+fn has_interactive_chat_service(services: &Value) -> bool {
+    services["services"].as_array().is_some_and(|list| {
+        list.iter().any(|s| {
+            matches!(
+                s["service"].as_str(),
+                Some("adaptation.planner" | "agent.runner" | "agent.runner.codex")
+            )
+        })
+    })
+}
+
+fn format_dashboard_overview(web_url: Option<&str>, plugin_count: usize) -> String {
+    let mut lines = vec![format!(
+        "Runtime Dashboard — {plugin_count} active plugin(s), no built-in chat agent mounted."
+    )];
+    if let Some(url) = web_url {
+        lines.push(format!("Web app: {url}"));
+    }
+    lines.push(String::new());
+    lines.push(
+        "Use your coding agent in this repo (instructions auto-synced to .bridle/AGENT.md)."
+            .into(),
+    );
+    lines.push(
+        "After edits, press [r] to hot-reload the selected plugin or [u] to roll back.".into(),
+    );
+    lines.push(String::new());
+    lines.push(
+        "Keys: [j/k] select · [r] reload · [u] rollback · [:] palette · [/] search · [i] chat · [R] refresh · [q] quit".into(),
+    );
+    lines.join("\n")
 }
 
 async fn refresh_state(socket: &Path, app: &mut AppState) {
@@ -436,6 +471,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     app.sync_chat(&socket).await?;
     refresh_state(&socket, &mut app).await;
+    if let Ok(services) =
+        call_daemon(&socket, "service.list", json!({ "path": app.project_path })).await
+        && !has_interactive_chat_service(&services)
+    {
+        let web_url = call_daemon(&socket, "api.info", json!({ "path": app.project_path }))
+            .await
+            .ok()
+            .filter(|v| v["running"] == true)
+            .and_then(|v| v["url"].as_str().map(str::to_owned));
+        app.mode = InputMode::Normal;
+        app.output = format_dashboard_overview(web_url.as_deref(), app.plugins.len());
+    }
     match layout::Presentation::load() {
         Ok(layout) => app.layout = layout,
         Err(e) => app.status_line = format!("Using default layout: {e}"),
@@ -836,5 +883,37 @@ mod tests {
         assert!(rendered.contains("BRIDLE"));
         assert!(rendered.contains("song-to-html"));
         assert!(rendered.contains("dev-server"));
+    }
+
+    #[test]
+    fn chat_service_detection_switches_to_dashboard_when_absent() {
+        let no_chat = json!({
+            "services": [
+                { "service": "api.service", "plugin_id": "api-http-ws" },
+                { "service": "song.render", "plugin_id": "song-to-html" }
+            ]
+        });
+        assert!(!has_interactive_chat_service(&no_chat));
+
+        for svc in ["adaptation.planner", "agent.runner", "agent.runner.codex"] {
+            let with_chat = json!({ "services": [{ "service": svc }] });
+            assert!(has_interactive_chat_service(&with_chat), "{svc}");
+        }
+
+        let mut app = AppState::new("/home/user/app-music-studio".into());
+        app.mode = InputMode::Normal;
+        app.output = format_dashboard_overview(Some("http://127.0.0.1:41234"), 3);
+        let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
+        terminal.draw(|f| draw_ui(f, &app)).unwrap();
+        let rendered: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(rendered.contains("Runtime Dashboard"));
+        assert!(rendered.contains("http://127.0.0.1:41234"));
+        assert!(rendered.contains(".bridle/AGENT.md"));
     }
 }
